@@ -44,7 +44,7 @@ enum DoorReaderInner {
     #[cfg(windows)]
     Pipe(tokio::io::ReadHalf<tokio::net::windows::named_pipe::NamedPipeClient>),
     #[cfg(unix)]
-    Pipe(tokio::io::ReadHalf<Box<tokio::net::UnixStream>>),
+    Pipe(tokio::io::ReadHalf<tokio::net::UnixStream>),
     Ws(
         futures_util::stream::SplitStream<
             tokio_tungstenite::WebSocketStream<
@@ -58,7 +58,7 @@ enum DoorWriter {
     #[cfg(windows)]
     Pipe(tokio::io::WriteHalf<tokio::net::windows::named_pipe::NamedPipeClient>),
     #[cfg(unix)]
-    Pipe(tokio::io::WriteHalf<Box<tokio::net::UnixStream>>),
+    Pipe(tokio::io::WriteHalf<tokio::net::UnixStream>),
     Ws(
         futures_util::stream::SplitSink<
             tokio_tungstenite::WebSocketStream<
