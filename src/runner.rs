@@ -647,6 +647,86 @@ mod tests {
         assert_eq!(first + &second + &decoder.finish(), "a\u{11f}");
     }
 
+    /// The sandbox boundary is real, not a label: a run may write
+    /// inside the workspace root and must fail writing outside it
+    /// (where the platform offers a boundary at all — the result's
+    /// own `boundary` word says which case ran).
+    #[tokio::test]
+    async fn the_sandbox_confines_writes_to_the_workspace() {
+        let stamp = std::process::id();
+        let ws = std::env::temp_dir().join(format!("ob-exec-sandbox-ws-{stamp}"));
+        let outside = std::env::temp_dir().join(format!("ob-exec-sandbox-out-{stamp}"));
+        for dir in [&ws, &outside] {
+            let _ = std::fs::remove_dir_all(dir);
+            std::fs::create_dir_all(dir).expect("dir");
+        }
+        let shell = resolve_shell();
+        let inside = ws.join("inside.txt");
+        let evil = outside.join("evil.txt");
+        let write_cmd = |target: &std::path::Path| -> String {
+            if shell.dialect == "powershell" {
+                format!("Set-Content -LiteralPath '{}' -Value ok", target.display())
+            } else {
+                format!("printf ok > '{}'", target.display())
+            }
+        };
+        let run_one = |target: std::path::PathBuf, job_id: String| {
+            let ws = ws.clone();
+            let command = write_cmd(&target);
+            async move {
+                let (tx, mut rx) = mpsc::channel::<Vec<u8>>(64);
+                let job = JobRun {
+                    job_id: job_id.clone(),
+                    command,
+                    cwd: None,
+                    workspace_root: ws.display().to_string(),
+                    timeout_seconds: 30,
+                };
+                run_job(job, &tx, Arc::new(AtomicBool::new(false)), |_| {}).await;
+                let mut boundary = String::new();
+                let mut state = String::new();
+                let mut exit_code = None;
+                while let Ok(frame) = rx.try_recv() {
+                    let request: DaemonRequest =
+                        serde_json::from_slice(&frame).expect("frame parses");
+                    if request.action == JOB_RESULT {
+                        boundary = request.payload["boundary"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_owned();
+                        state = request.payload["state"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_owned();
+                        exit_code = request.payload["exitCode"].as_i64();
+                    }
+                }
+                (boundary, state, exit_code)
+            }
+        };
+
+        let (boundary, state, exit_code) =
+            run_one(inside.clone(), "job-sandbox-in".to_owned()).await;
+        eprintln!("SANDBOX inside-write boundary={boundary} state={state} exit={exit_code:?}");
+        assert_eq!(state, "finished", "inside write finishes: {state}");
+        assert_eq!(exit_code, Some(0), "inside write exits clean");
+        assert!(inside.is_file(), "inside file was written");
+
+        let (boundary2, state2, exit2) = run_one(evil.clone(), "job-sandbox-out".to_owned()).await;
+        eprintln!("SANDBOX outside-write boundary={boundary2} state={state2} exit={exit2:?}");
+        if boundary == "mxc" || boundary == "bwrap" || boundary == "seatbelt" {
+            assert!(
+                !evil.exists(),
+                "the sandbox must refuse the outside write (boundary {boundary})"
+            );
+            assert_ne!(exit2, Some(0), "outside write must not succeed");
+        } else {
+            eprintln!("SANDBOX no boundary on this machine; confinement not assertable");
+        }
+        let _ = std::fs::remove_dir_all(&ws);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
     #[tokio::test]
     async fn a_simple_command_streams_and_finishes() {
         let dir = std::env::temp_dir().join(format!("ob-exec-run-{}", std::process::id()));
