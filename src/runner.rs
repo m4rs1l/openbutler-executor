@@ -1,0 +1,685 @@
+//! Running one daemon-sent command: resolve the platform shell,
+//! confine the working directory to the declared workspace root,
+//! spawn under the OS-native sandbox, stream output, and close
+//! with one terminal result. The command text is opaque — this
+//! module never interprets it.
+
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use openbutler_protocol::envelope::DaemonRequest;
+use openbutler_protocol::job::{JOB_OUTPUT, JOB_RESULT, JobOutput, JobResult, JobRun};
+use serde::Serialize;
+use tokio::sync::mpsc;
+
+use crate::OUTPUT_CHUNK_BYTES;
+use crate::sandbox::NativeSandbox;
+
+/// One resolved shell: executable, launcher flags, dialect key
+/// (`powershell` / `cmd` / `posix`) reported at hello so the daemon
+/// generates commands in the dialect this machine will run.
+pub struct ResolvedShell {
+    pub executable: String,
+    pub launcher_args: Vec<String>,
+    pub dialect: &'static str,
+}
+
+fn on_path(name: &str) -> bool {
+    #[cfg(windows)]
+    let exe = format!("{name}.exe");
+    #[cfg(not(windows))]
+    let exe = name.to_owned();
+    std::env::var_os("PATH")
+        .map(|paths| std::env::split_paths(&paths).any(|dir| dir.join(&exe).is_file()))
+        .unwrap_or(false)
+}
+
+/// The shell this machine runs commands under: pwsh, else
+/// powershell, else cmd on Windows; `$SHELL`, else `/bin/sh`, on
+/// unix.
+pub fn resolve_shell() -> ResolvedShell {
+    #[cfg(windows)]
+    {
+        for (exe, dialect) in [("pwsh", "powershell"), ("powershell", "powershell")] {
+            if on_path(exe) {
+                return ResolvedShell {
+                    executable: exe.to_owned(),
+                    launcher_args: vec![
+                        "-NoLogo".to_owned(),
+                        "-NoProfile".to_owned(),
+                        "-NonInteractive".to_owned(),
+                        "-Command".to_owned(),
+                    ],
+                    dialect,
+                };
+            }
+        }
+        ResolvedShell {
+            executable: "cmd".to_owned(),
+            launcher_args: vec!["/C".to_owned()],
+            dialect: "cmd",
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let shell = std::env::var("SHELL")
+            .ok()
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| "/bin/sh".to_owned());
+        ResolvedShell {
+            executable: shell,
+            launcher_args: vec!["-c".to_owned()],
+            dialect: "posix",
+        }
+    }
+}
+
+/// The shell dialect key for the hello frame.
+pub fn shell_dialect_key() -> &'static str {
+    resolve_shell().dialect
+}
+
+/// The command line the MXC probe runs: the resolved shell with a
+/// trivial command, built exactly like a real run.
+#[cfg(windows)]
+pub fn mxc_probe_commandline() -> String {
+    let shell = resolve_shell();
+    let mut cmdline = format!("\"{}\"", shell.executable);
+    for flag in &shell.launcher_args {
+        cmdline.push_str(&format!(" \"{flag}\""));
+    }
+    cmdline.push_str(" \"exit 0\"");
+    cmdline
+}
+
+/// Incremental output decoder: UTF-8 first with an incomplete tail
+/// carried to the next read; the moment a sequence is invalid the
+/// stream follows the system ANSI code page (a Windows child writes
+/// its locale encoding, where the dotless i is a lone byte).
+struct ChildOutput {
+    pending: Vec<u8>,
+    ansi: bool,
+    code_page: u16,
+}
+
+impl ChildOutput {
+    fn new() -> Self {
+        Self {
+            pending: Vec::new(),
+            ansi: false,
+            code_page: system_code_page(),
+        }
+    }
+
+    fn push(&mut self, bytes: &[u8]) -> String {
+        self.pending.extend_from_slice(bytes);
+        if self.ansi {
+            return decode_ansi(std::mem::take(&mut self.pending), self.code_page);
+        }
+        match std::str::from_utf8(&self.pending) {
+            Ok(text) => {
+                let owned = text.to_owned();
+                self.pending.clear();
+                owned
+            }
+            Err(error) => match error.error_len() {
+                Some(_) => {
+                    self.ansi = true;
+                    decode_ansi(std::mem::take(&mut self.pending), self.code_page)
+                }
+                None => {
+                    let good = error.valid_up_to();
+                    let text = String::from_utf8_lossy(&self.pending[..good]).into_owned();
+                    self.pending.drain(..good);
+                    text
+                }
+            },
+        }
+    }
+
+    fn finish(&mut self) -> String {
+        let pending = std::mem::take(&mut self.pending);
+        if pending.is_empty() {
+            return String::new();
+        }
+        if self.ansi {
+            return decode_ansi(pending, self.code_page);
+        }
+        String::from_utf8_lossy(&pending).into_owned()
+    }
+}
+
+fn decode_ansi(bytes: Vec<u8>, code_page: u16) -> String {
+    match codepage::to_encoding(code_page) {
+        Some(encoding) => encoding.decode_without_bom_handling(&bytes).0.into_owned(),
+        None => String::from_utf8_lossy(&bytes).into_owned(),
+    }
+}
+
+#[cfg(windows)]
+fn system_code_page() -> u16 {
+    use winreg::enums::HKEY_LOCAL_MACHINE;
+    winreg::RegKey::predef(HKEY_LOCAL_MACHINE)
+        .open_subkey(r"SYSTEM\CurrentControlSet\Control\Nls\CodePage")
+        .and_then(|key| key.get_value::<String, _>("ACP"))
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(65001)
+}
+
+#[cfg(not(windows))]
+fn system_code_page() -> u16 {
+    65001
+}
+
+/// One chunk frame as the wire spells it (camelCase payload
+/// flattened into the envelope, newline-delimited).
+fn job_frame<T: Serialize>(action: &str, payload: &T) -> Option<Vec<u8>> {
+    let value = serde_json::to_value(payload).ok()?;
+    let mut frame = DaemonRequest::new(uuid::Uuid::new_v4().simple().to_string(), action);
+    frame.payload = value.as_object()?.clone();
+    let mut bytes = serde_json::to_vec(&frame).ok()?;
+    bytes.push(b'\n');
+    Some(bytes)
+}
+
+/// Output split into wire-sized pieces on char boundaries.
+fn bounded_chunks(text: &str, max_bytes: usize) -> Vec<String> {
+    let mut chunks = Vec::new();
+    let mut rest = text;
+    while !rest.is_empty() {
+        let mut end = rest.len().min(max_bytes);
+        while end > 0 && !rest.is_char_boundary(end) {
+            end -= 1;
+        }
+        let (head, tail) = rest.split_at(end);
+        chunks.push(head.to_owned());
+        rest = tail;
+    }
+    chunks
+}
+
+async fn emit_output(
+    out_tx: &mpsc::Sender<Vec<u8>>,
+    job_id: &str,
+    seq: &mut u64,
+    stream: &str,
+    text: &str,
+) {
+    for chunk in bounded_chunks(text, OUTPUT_CHUNK_BYTES) {
+        let output = JobOutput {
+            job_id: job_id.to_owned(),
+            seq: *seq,
+            stream: stream.to_owned(),
+            chunk,
+        };
+        let Some(frame) = job_frame(JOB_OUTPUT, &output) else {
+            return;
+        };
+        if out_tx.send(frame).await.is_err() {
+            return;
+        }
+        *seq += 1;
+    }
+}
+
+async fn emit_result(out_tx: &mpsc::Sender<Vec<u8>>, result: &JobResult) {
+    if let Some(frame) = job_frame(JOB_RESULT, result) {
+        let _ = out_tx.send(frame).await;
+    }
+}
+
+fn failed_result(job_id: &str, error: String, boundary: &str) -> JobResult {
+    JobResult {
+        job_id: job_id.to_owned(),
+        state: "failed".to_owned(),
+        exit_code: None,
+        error: Some(error),
+        boundary: Some(boundary.to_owned()),
+        result: None,
+    }
+}
+
+/// The granted scratch tree a run's temp variables point at.
+fn scratch_root() -> PathBuf {
+    std::env::temp_dir().join("openbutler-executor-scratch")
+}
+
+/// Runs one daemon-sent command end to end and closes with exactly
+/// one terminal result frame.
+pub async fn run_job(
+    job: JobRun,
+    out_tx: &mpsc::Sender<Vec<u8>>,
+    stop: Arc<AtomicBool>,
+    on_done: impl FnOnce(&str),
+) {
+    let boundary = NativeSandbox::detect();
+    let result = run_job_inner(&job, out_tx, &stop, boundary).await;
+    emit_result(out_tx, &result).await;
+    on_done(&job.job_id);
+}
+
+async fn run_job_inner(
+    job: &JobRun,
+    out_tx: &mpsc::Sender<Vec<u8>>,
+    stop: &Arc<AtomicBool>,
+    boundary: NativeSandbox,
+) -> JobResult {
+    let root = match std::fs::canonicalize(&job.workspace_root) {
+        Ok(root) if root.is_dir() => root,
+        _ => {
+            return failed_result(
+                &job.job_id,
+                "The workspace root does not exist on this machine.".to_owned(),
+                boundary.wire_word(),
+            );
+        }
+    };
+    let cwd_path = match &job.cwd {
+        Some(cwd) if !cwd.is_empty() => {
+            if Path::new(cwd).is_absolute() {
+                PathBuf::from(cwd)
+            } else {
+                root.join(cwd)
+            }
+        }
+        _ => root.clone(),
+    };
+    let cwd = match std::fs::canonicalize(&cwd_path) {
+        Ok(dir) if dir.is_dir() => dir,
+        _ => {
+            return failed_result(
+                &job.job_id,
+                "The working directory does not exist on this machine.".to_owned(),
+                boundary.wire_word(),
+            );
+        }
+    };
+    if !cwd.starts_with(&root) {
+        return failed_result(
+            &job.job_id,
+            "The working directory is outside the workspace.".to_owned(),
+            boundary.wire_word(),
+        );
+    }
+    let scratch = scratch_root();
+    let _ = std::fs::create_dir_all(&scratch);
+    let timeout = Duration::from_secs(job.timeout_seconds.max(1));
+
+    #[cfg(windows)]
+    if boundary == NativeSandbox::Mxc {
+        return run_mxc(job, out_tx, &root, &cwd, &scratch, timeout, stop).await;
+    }
+
+    run_spawn(job, out_tx, stop, boundary, &cwd, &root, &scratch, timeout).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_spawn(
+    job: &JobRun,
+    out_tx: &mpsc::Sender<Vec<u8>>,
+    stop: &Arc<AtomicBool>,
+    boundary: NativeSandbox,
+    cwd: &Path,
+    root: &Path,
+    scratch: &Path,
+    timeout: Duration,
+) -> JobResult {
+    let shell = resolve_shell();
+    let mut arguments = shell.launcher_args.clone();
+    arguments.push(job.command.clone());
+
+    let (program, arguments, spawn_cwd) =
+        wrap(boundary, &shell.executable, arguments, cwd, root, scratch);
+
+    let mut command = std::process::Command::new(&program);
+    command
+        .args(&arguments)
+        .current_dir(&spawn_cwd)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    apply_child_env(&mut command, scratch);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000);
+    }
+
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            return failed_result(
+                &job.job_id,
+                format!("could not start the command: {error}"),
+                boundary.wire_word(),
+            );
+        }
+    };
+    let pid = child.id();
+
+    let (chunk_tx, chunk_rx) = std::sync::mpsc::channel::<(&'static str, String)>();
+    let mut readers = Vec::new();
+    let (Some(stdout_pipe), Some(stderr_pipe)) = (child.stdout.take(), child.stderr.take()) else {
+        return failed_result(
+            &job.job_id,
+            "could not capture the command output".to_owned(),
+            boundary.wire_word(),
+        );
+    };
+    let pipes: [(&'static str, Box<dyn Read + Send>); 2] = [
+        ("stdout", Box::new(stdout_pipe) as Box<dyn Read + Send>),
+        ("stderr", Box::new(stderr_pipe) as Box<dyn Read + Send>),
+    ];
+    for (stream_name, mut pipe) in pipes {
+        let tx = chunk_tx.clone();
+        readers.push(std::thread::spawn(move || {
+            let mut decoder = ChildOutput::new();
+            let mut buffer = [0u8; 8192];
+            loop {
+                match pipe.read(&mut buffer) {
+                    Ok(0) | Err(_) => break,
+                    Ok(count) => {
+                        let text = decoder.push(&buffer[..count]);
+                        if !text.is_empty() {
+                            let _ = tx.send((stream_name, text));
+                        }
+                    }
+                }
+            }
+            let tail = decoder.finish();
+            if !tail.is_empty() {
+                let _ = tx.send((stream_name, tail));
+            }
+        }));
+    }
+    drop(chunk_tx);
+
+    let mut seq: u64 = 0;
+    let deadline = tokio::time::Instant::now() + timeout;
+    let (state, exit_code) = loop {
+        while let Ok((stream, text)) = chunk_rx.try_recv() {
+            emit_output(out_tx, &job.job_id, &mut seq, stream, &text).await;
+        }
+        if stop.load(Ordering::SeqCst) {
+            kill_tree(pid);
+            break ("cancelled", None);
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break ("finished", status.code()),
+            Ok(None) => {}
+            Err(_) => break ("failed", None),
+        }
+        if tokio::time::Instant::now() >= deadline {
+            kill_tree(pid);
+            break ("timed_out", None);
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    for reader in readers {
+        let _ = reader.join();
+    }
+    while let Ok((stream, text)) = chunk_rx.try_recv() {
+        emit_output(out_tx, &job.job_id, &mut seq, stream, &text).await;
+    }
+    let _ = child.wait();
+
+    JobResult {
+        job_id: job.job_id.clone(),
+        state: state.to_owned(),
+        exit_code,
+        error: match state {
+            "timed_out" => Some(format!(
+                "Command exceeded {} seconds. Cancellation was requested; inspect the target before retrying because external effects may be incomplete.",
+                timeout.as_secs()
+            )),
+            "cancelled" => Some("The run was stopped by the user.".to_owned()),
+            _ => None,
+        },
+        boundary: Some(boundary.wire_word().to_owned()),
+        result: None,
+    }
+}
+
+/// The boundary wrap for one spawn: bwrap on Linux, Seatbelt on
+/// macOS, the plain spawn where no backend exists.
+#[allow(unused_variables)]
+fn wrap(
+    boundary: NativeSandbox,
+    executable: &str,
+    arguments: Vec<String>,
+    cwd: &Path,
+    root: &Path,
+    scratch: &Path,
+) -> (String, Vec<String>, PathBuf) {
+    #[cfg(target_os = "linux")]
+    if boundary == NativeSandbox::Bwrap {
+        let argv = crate::sandbox::bwrap_shell_argv(executable, &arguments, cwd, root, scratch);
+        let sandbox_cwd = argv
+            .iter()
+            .position(|arg| arg == "--chdir")
+            .and_then(|index| argv.get(index + 1))
+            .cloned()
+            .unwrap_or_else(|| "/workspace".to_owned());
+        return ("bwrap".to_owned(), argv, PathBuf::from(sandbox_cwd));
+    }
+    #[cfg(target_os = "macos")]
+    if boundary == NativeSandbox::Seatbelt {
+        let profile = crate::sandbox::seatbelt_profile(root, scratch);
+        let argv = crate::sandbox::seatbelt_shell_argv(&profile, executable, &arguments);
+        return ("sandbox-exec".to_owned(), argv, cwd.to_path_buf());
+    }
+    let _ = (cwd, root, scratch);
+    (executable.to_owned(), arguments, cwd.to_path_buf())
+}
+
+/// The child environment: an explicit allowlist mirroring the MXC
+/// construction. This process's environment never reaches a child
+/// wholesale; temp roots point at the granted scratch tree.
+fn apply_child_env(builder: &mut std::process::Command, scratch: &Path) {
+    builder.env_clear();
+    for key in [
+        "PATH",
+        "PATHEXT",
+        "COMSPEC",
+        "HOME",
+        "USERPROFILE",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "TZ",
+    ] {
+        if let Ok(value) = std::env::var(key) {
+            builder.env(key, value);
+        }
+    }
+    #[cfg(windows)]
+    {
+        let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_owned());
+        builder.env("SystemRoot", system_root);
+        builder.env("LOCALAPPDATA", scratch.display().to_string());
+    }
+    let scratch_text = scratch.display().to_string();
+    builder.env("TEMP", &scratch_text);
+    builder.env("TMP", &scratch_text);
+    builder.env("TMPDIR", &scratch_text);
+}
+
+fn kill_tree(pid: u32) {
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+    #[cfg(unix)]
+    {
+        // The child leads its own process group (process_group(0) at
+        // spawn), so a negative pid signals the whole tree.
+        let _ = std::process::Command::new("kill")
+            .args(["-KILL", &format!("-{pid}")])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+}
+
+/// One run through Windows MXC: the SDK owns spawn, capture and
+/// timeout in one shot; the captured output then travels as the
+/// same chunks a streamed run would send. Network and UI stay
+/// omitted (denied by default); the workspace and scratch trees
+/// are the only granted writes.
+#[cfg(windows)]
+async fn run_mxc(
+    job: &JobRun,
+    out_tx: &mpsc::Sender<Vec<u8>>,
+    root: &Path,
+    cwd: &Path,
+    scratch: &Path,
+    timeout: Duration,
+    stop: &Arc<AtomicBool>,
+) -> JobResult {
+    use mxc_sdk::v1::policy::FilesystemPolicy;
+    use mxc_sdk::v1::{ContainerRequest, RunOptions, run};
+
+    let shell = resolve_shell();
+    let mut cmdline = format!("\"{}\"", shell.executable);
+    for flag in &shell.launcher_args {
+        cmdline.push_str(&format!(" \"{flag}\""));
+    }
+    cmdline.push_str(&format!(" \"{}\"", job.command.replace('"', "")));
+
+    let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_owned());
+    let mut request = ContainerRequest::new(cmdline);
+    request.filesystem = Some(FilesystemPolicy {
+        readwrite_paths: vec![root.display().to_string(), scratch.display().to_string()],
+        readonly_paths: vec![format!("{system_root}\\System32")],
+        denied_paths: Vec::new(),
+        clear_policy_on_exit: None,
+    });
+    // MXC refuses Win32-prefixed paths: hand it the plain form.
+    let mut working_directory = cwd.display().to_string();
+    for prefix in [r"\\?\", r"\\.\"] {
+        if working_directory.starts_with(prefix) {
+            working_directory = working_directory[prefix.len()..].to_owned();
+            break;
+        }
+    }
+    request.working_directory = Some(working_directory);
+    request.environment = Some(vec![
+        ("SystemRoot".to_owned(), system_root),
+        ("LOCALAPPDATA".to_owned(), scratch.display().to_string()),
+        ("TEMP".to_owned(), scratch.display().to_string()),
+        ("TMP".to_owned(), scratch.display().to_string()),
+    ]);
+    request.timeout_ms = Some(timeout.as_millis().min(u128::from(u32::MAX)) as u32);
+
+    let execution =
+        tokio::task::spawn_blocking(move || run(request, RunOptions { telemetry: None })).await;
+    let _ = stop;
+    match execution {
+        Ok(Ok(execution)) => {
+            let stdout = String::from_utf8_lossy(&execution.stdout).into_owned();
+            let stderr = String::from_utf8_lossy(&execution.stderr).into_owned();
+            let mut seq: u64 = 0;
+            emit_output(out_tx, &job.job_id, &mut seq, "stdout", &stdout).await;
+            emit_output(out_tx, &job.job_id, &mut seq, "stderr", &stderr).await;
+            let (state, exit_code, error) = match execution.outcome {
+                mxc_sdk::v1::WaitResult::Exited(code) => ("finished", Some(code), None),
+                _ => (
+                    "timed_out",
+                    None,
+                    Some(format!(
+                        "Command exceeded {} seconds. Cancellation was requested; inspect the target before retrying because external effects may be incomplete.",
+                        timeout.as_secs()
+                    )),
+                ),
+            };
+            JobResult {
+                job_id: job.job_id.clone(),
+                state: state.to_owned(),
+                exit_code,
+                error,
+                boundary: Some("mxc".to_owned()),
+                result: None,
+            }
+        }
+        Ok(Err(error)) => failed_result(&job.job_id, format!("MXC: {error}"), "mxc"),
+        Err(error) => failed_result(
+            &job.job_id,
+            format!("could not run the command: {error}"),
+            "mxc",
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::*;
+
+    #[test]
+    fn chunks_never_exceed_the_cap_or_split_a_character() {
+        let text = "a".repeat(5000) + "ş";
+        let chunks = bounded_chunks(&text, 4096);
+        assert!(chunks.iter().all(|c| c.len() <= 4096));
+        assert_eq!(chunks.concat(), text);
+    }
+
+    #[test]
+    fn decoder_carries_a_split_character() {
+        let mut decoder = ChildOutput::new();
+        let bytes = "a\u{11f}".as_bytes();
+        let first = decoder.push(&bytes[..2]);
+        let second = decoder.push(&bytes[2..]);
+        assert_eq!(first + &second + &decoder.finish(), "a\u{11f}");
+    }
+
+    #[tokio::test]
+    async fn a_simple_command_streams_and_finishes() {
+        let dir = std::env::temp_dir().join(format!("ob-exec-run-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let (tx, mut rx) = mpsc::channel::<Vec<u8>>(16);
+        let shell = resolve_shell();
+        let command = if shell.dialect == "powershell" {
+            "Write-Output hello-bridge".to_owned()
+        } else {
+            "echo hello-bridge".to_owned()
+        };
+        let job = JobRun {
+            job_id: "job-test-1".to_owned(),
+            command,
+            cwd: None,
+            workspace_root: dir.display().to_string(),
+            timeout_seconds: 30,
+        };
+        run_job(job, &tx, Arc::new(AtomicBool::new(false)), |_| {}).await;
+        let mut saw_output = false;
+        let mut saw_result = false;
+        while let Ok(frame) = rx.try_recv() {
+            let request: DaemonRequest = serde_json::from_slice(&frame).expect("frame parses");
+            if request.action == JOB_OUTPUT {
+                saw_output = true;
+            }
+            if request.action == JOB_RESULT {
+                saw_result = true;
+                assert_eq!(request.payload["state"], "finished");
+                assert_eq!(request.payload["exitCode"], 0);
+            }
+        }
+        assert!(saw_output, "output streamed");
+        assert!(saw_result, "terminal result sent");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

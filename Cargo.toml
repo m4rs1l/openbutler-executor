@@ -1,0 +1,49 @@
+[package]
+name = "openbutler-executor"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "The OpenButler origin executor: a tool-independent runner bridge. The daemon sends one command; the executor runs it under its OS-native sandbox and streams the output back."
+default-run = "openbutler-executor"
+
+[[bin]]
+name = "openbutler-executor"
+path = "src/main.rs"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+
+[dependencies]
+openbutler-protocol = { git = "https://github.com/m4rs1l/openbutler-protocol", rev = "0ad53ab71c68893029c9501d7b1a69148cc15eb4", version = "0.0.12" }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+tokio = { version = "1", features = [
+    "rt-multi-thread",
+    "net",
+    "process",
+    "sync",
+    "io-util",
+    "macros",
+    "time",
+    "signal",
+] }
+tokio-tungstenite = "0.29"
+futures-util = "0.3"
+uuid = { version = "1", features = ["v4"] }
+sysinfo = "0.40.4"
+fs2 = "0.4.3"
+base64 = "0.23.1"
+sha2 = "0.10"
+reqwest = { version = "0.13.5", default-features = false, features = ["native-tls-vendored"] }
+tar = "0.4.46"
+flate2 = "1.1.11"
+codepage = "0.1.3"
+encoding_rs = "0.8"
+
+[target.'cfg(windows)'.dependencies]
+mxc-sdk = "1.2.0"
+winreg = "0.55"

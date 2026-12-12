@@ -1,0 +1,156 @@
+name: release
+
+# One tag, one release: the executor-only archives — linux amd64/arm64,
+# windows and darwin arm64 — each carrying the single
+# `openbutler-executor` binary client installers provision from. The
+# tag must carry the package version; the build fails otherwise, so a
+# release can never claim a version the binary does not report.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  # A tag is a promise that the tree passes its own gates. The release
+  # refuses to publish while fmt, clippy or the suite is red.
+  verify:
+    name: verify (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup show
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test
+
+  build:
+    name: build (${{ matrix.asset }})
+    needs: verify
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - asset: linux-amd64
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - asset: linux-arm64
+            os: ubuntu-latest
+            target: aarch64-unknown-linux-gnu
+          - asset: windows-amd64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+          - asset: darwin-arm64
+            os: macos-latest
+            target: aarch64-apple-darwin
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup show
+      - run: rustup target add ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+
+      # The bundled SQLite in the dependency graph is C: the arm64
+      # linux build needs a cross gcc.
+      - name: cross toolchain (linux arm64)
+        if: matrix.asset == 'linux-arm64'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu
+          {
+            echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc"
+            echo "CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc"
+            echo "AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar"
+          } >> "$GITHUB_ENV"
+
+      - name: the tag carries the package version
+        shell: bash
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          crate="$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)"
+          if [ "$tag" != "$crate" ]; then
+            echo "tag v$tag does not match the package version $crate" >&2
+            exit 1
+          fi
+
+      - run: cargo build --release --target ${{ matrix.target }}
+
+      - name: assemble (unix)
+        if: matrix.os != 'windows-latest'
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          stage="exec-stage"
+          mkdir -p "$stage"
+          cp "target/${{ matrix.target }}/release/openbutler-executor" "$stage/openbutler-executor"
+          chmod +x "$stage/openbutler-executor"
+          tar -czf "openbutler-executor-${version}-${{ matrix.asset }}.tar.gz" -C "$stage" openbutler-executor
+          if [ "${{ matrix.asset }}" = "linux-amd64" ]; then
+            "./$stage/openbutler-executor" --version
+          fi
+
+      - name: assemble (windows)
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $version = $env:GITHUB_REF_NAME -replace '^v', ''
+          New-Item -ItemType Directory -Force exec-stage | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/openbutler-executor.exe" "exec-stage/openbutler-executor.exe"
+          tar -czf "openbutler-executor-$version-${{ matrix.asset }}.tar.gz" -C exec-stage openbutler-executor.exe
+          & "./exec-stage/openbutler-executor.exe" --version
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: openbutler-executor-*.tar.gz
+          retention-days: 1
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: checksums
+        run: |
+          cd dist
+          sha256sum *.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+      - name: release notes
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          sh scripts/release-notes.sh "$version" CHANGELOG.md notes.md
+          previous="$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --limit 1 --json tagName --jq '.[0].tagName // empty' || true)"
+          if [ -n "$previous" ]; then
+            printf '\n**Full Changelog**: https://github.com/%s/compare/%s...%s\n' \
+              "$GITHUB_REPOSITORY" "$previous" "$GITHUB_REF_NAME" >> notes.md
+          else
+            printf '\n**Full Changelog**: https://github.com/%s/commits/%s\n' \
+              "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME" >> notes.md
+          fi
+          cat notes.md
+
+      - name: publish
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "openbutler-executor ${GITHUB_REF_NAME#v}" \
+            --notes-file notes.md

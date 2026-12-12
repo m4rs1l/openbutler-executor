@@ -1,0 +1,280 @@
+//! The bridge end to end: a fake daemon speaks the v3 door to the
+//! real `openbutler-executor` binary — hello with the shell
+//! dialect, auth, subscribe — then sends one `job.run` and reads
+//! the streamed output and terminal result back. The executor
+//! knows no tool names; the fake daemon speaks only commands.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use openbutler_protocol::envelope::DaemonRequest;
+use openbutler_protocol::job::{
+    EXECUTOR_PROTOCOL_VERSION, JOB_OUTPUT, JOB_RESULT, JOB_RUN, JobRun,
+};
+use serde_json::json;
+
+fn temp_data_dir(tag: &str) -> PathBuf {
+    static COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let base = std::env::temp_dir().join(format!(
+        "ob-exec-e2e-{tag}-{}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).expect("data dir");
+    base
+}
+
+fn write_credential(dir: &Path) {
+    let body = json!({
+        "sessionId": "dev-TEST00001",
+        "token": "synthetic-session-token",
+        "expiresAt": "2099-01-01T00:00:00.000Z",
+    });
+    std::fs::write(dir.join("credential.json"), body.to_string()).expect("credential");
+}
+
+fn machine_id(dir: &Path) -> String {
+    openbutler_executor::paths::machine_id(dir)
+}
+
+fn response(id: &str, ok: bool, body: serde_json::Value) -> Vec<u8> {
+    let mut map = serde_json::Map::new();
+    map.insert(
+        "version".to_owned(),
+        json!(openbutler_protocol::DAEMON_PROTOCOL_VERSION),
+    );
+    map.insert("id".to_owned(), json!(id));
+    map.insert("ok".to_owned(), json!(ok));
+    if ok {
+        map.insert("result".to_owned(), body);
+    } else {
+        map.insert("error".to_owned(), body);
+    }
+    map.insert("version".to_owned(), json!(EXECUTOR_PROTOCOL_VERSION));
+    let mut frame = serde_json::to_vec(&serde_json::Value::Object(map)).expect("response");
+    frame.push(b'\n');
+    frame
+}
+
+fn parse(frame: &[u8]) -> DaemonRequest {
+    serde_json::from_slice(frame).expect("frame is a request")
+}
+
+/// One newline frame off a byte stream, byte at a time (test frames
+/// are small; correctness over speed, same as the daemon harness).
+async fn read_frame<R: tokio::io::AsyncRead + Unpin>(reader: &mut R) -> Option<Vec<u8>> {
+    use tokio::io::AsyncReadExt;
+    let mut frame = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+        match reader.read(&mut byte).await {
+            Ok(0) | Err(_) => return None,
+            Ok(_) => {
+                if byte[0] == b'\n' {
+                    return Some(frame);
+                }
+                frame.push(byte[0]);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+type ServerDoor = tokio::net::windows::named_pipe::NamedPipeServer;
+#[cfg(unix)]
+type ServerDoor = tokio::net::UnixListener;
+#[cfg(windows)]
+type DoorStream = tokio::net::windows::named_pipe::NamedPipeServer;
+#[cfg(unix)]
+type DoorStream = tokio::net::UnixStream;
+
+fn bind_pipe(endpoint_name: &str) -> ServerDoor {
+    #[cfg(windows)]
+    {
+        tokio::net::windows::named_pipe::ServerOptions::new()
+            .first_pipe_instance(true)
+            .create(endpoint_name)
+            .expect("bind the pipe")
+    }
+    #[cfg(unix)]
+    {
+        let _ = std::fs::remove_file(endpoint_name);
+        tokio::net::UnixListener::bind(endpoint_name).expect("bind the socket")
+    }
+}
+
+async fn accept(
+    server: ServerDoor,
+) -> (
+    tokio::io::ReadHalf<DoorStream>,
+    tokio::io::WriteHalf<DoorStream>,
+) {
+    #[cfg(windows)]
+    {
+        server.connect().await.expect("the executor connects");
+        tokio::io::split(server)
+    }
+    #[cfg(unix)]
+    {
+        let listener = server;
+        let (stream, _) = listener.accept().await.expect("the executor connects");
+        tokio::io::split(stream)
+    }
+}
+
+async fn send<W: tokio::io::AsyncWrite + Unpin>(writer: &mut W, frame: &[u8]) {
+    use tokio::io::AsyncWriteExt;
+    writer.write_all(frame).await.expect("write the frame");
+    writer.flush().await.expect("flush the frame");
+}
+
+fn spawn_serve(dir: &Path) -> Child {
+    Command::new(env!("CARGO_BIN_EXE_openbutler-executor"))
+        .env("OPENBUTLER_DATA_DIR", dir)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn the serve")
+}
+
+#[tokio::test]
+async fn the_real_serve_runs_a_command_end_to_end() {
+    let dir = temp_data_dir("run");
+    write_credential(&dir);
+    let endpoint = openbutler_protocol::endpoint::endpoint_for(&dir);
+    let origin = machine_id(&dir);
+    let workspace = temp_data_dir("ws");
+    let dialect_command = if cfg!(windows) {
+        "Write-Output hello-bridge"
+    } else {
+        "echo hello-bridge"
+    };
+
+    let server = bind_pipe(&endpoint.socket_name());
+    let mut serve = spawn_serve(&dir);
+    let (mut reader, mut writer) = accept(server).await;
+
+    // Hello: the executor declares the v3 range and its shell.
+    let hello = parse(&read_frame(&mut reader).await.expect("hello frame"));
+    assert_eq!(hello.action, "executor.hello");
+    assert_eq!(hello.payload["protocolMin"], EXECUTOR_PROTOCOL_VERSION);
+    assert_eq!(hello.payload["protocolMax"], EXECUTOR_PROTOCOL_VERSION);
+    let shell = hello.payload["shell"].as_str().expect("shell declared");
+    assert!(
+        ["powershell", "cmd", "posix"].contains(&shell),
+        "dialect key: {shell}"
+    );
+    send(
+        &mut writer,
+        &response(
+            &hello.id,
+            true,
+            json!({ "chosenVersion": EXECUTOR_PROTOCOL_VERSION }),
+        ),
+    )
+    .await;
+
+    // Auth.
+    let auth = parse(&read_frame(&mut reader).await.expect("auth frame"));
+    assert_eq!(auth.action, "auth");
+    assert_eq!(auth.version, EXECUTOR_PROTOCOL_VERSION);
+    send(
+        &mut writer,
+        &response(&auth.id, true, json!({ "authenticated": true })),
+    )
+    .await;
+
+    // Subscribe: this machine's own origin id.
+    let subscribe = parse(&read_frame(&mut reader).await.expect("subscribe frame"));
+    assert_eq!(subscribe.action, "executor.subscribe");
+    assert_eq!(subscribe.payload["originId"], origin);
+    send(
+        &mut writer,
+        &response(&subscribe.id, true, json!({ "subscribed": true })),
+    )
+    .await;
+
+    // One run job: command in, streamed output + terminal result out.
+    let run = JobRun {
+        job_id: "job-bridge-1".to_owned(),
+        command: dialect_command.to_owned(),
+        cwd: None,
+        workspace_root: workspace.display().to_string(),
+        timeout_seconds: 30,
+    };
+    let mut frame = DaemonRequest::new("job-bridge-1", JOB_RUN);
+    frame.version = EXECUTOR_PROTOCOL_VERSION;
+    frame.payload = serde_json::to_value(&run)
+        .expect("run value")
+        .as_object()
+        .expect("run object")
+        .clone();
+    let mut bytes = serde_json::to_vec(&frame).expect("run encodes");
+    bytes.push(b'\n');
+    send(&mut writer, &bytes).await;
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut saw_output = String::new();
+    loop {
+        let next = tokio::time::timeout(Duration::from_secs(5), read_frame(&mut reader)).await;
+        let frame = next.expect("frame before deadline").expect("frame present");
+        assert!(Instant::now() < deadline, "result frame in time");
+        let request = parse(&frame);
+        if request.action == JOB_OUTPUT {
+            assert_eq!(request.payload["jobId"], "job-bridge-1");
+            if let Some(chunk) = request.payload["chunk"].as_str() {
+                saw_output.push_str(chunk);
+            }
+        } else if request.action == JOB_RESULT {
+            assert_eq!(request.payload["jobId"], "job-bridge-1");
+            assert_eq!(request.payload["state"], "finished");
+            assert_eq!(request.payload["exitCode"], 0);
+            break;
+        }
+    }
+    assert!(saw_output.contains("hello-bridge"), "output: {saw_output}");
+
+    let _ = serve.kill();
+    let _ = serve.wait();
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&workspace);
+}
+
+#[test]
+fn binary_reports_its_own_name_and_version() {
+    let out = Command::new(env!("CARGO_BIN_EXE_openbutler-executor"))
+        .arg("--version")
+        .output()
+        .expect("run --version");
+    assert!(out.status.success());
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.starts_with("openbutler-executor "), "{text}");
+}
+
+#[test]
+fn binary_status_on_clean_dir_exits_2() {
+    let dir = temp_data_dir("status");
+    let out = Command::new(env!("CARGO_BIN_EXE_openbutler-executor"))
+        .arg("--status")
+        .env("OPENBUTLER_DATA_DIR", &dir)
+        .output()
+        .expect("run --status");
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("not running"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn binary_shutdown_on_clean_dir_exits_2() {
+    let dir = temp_data_dir("shutdown");
+    let out = Command::new(env!("CARGO_BIN_EXE_openbutler-executor"))
+        .arg("--shutdown")
+        .env("OPENBUTLER_DATA_DIR", &dir)
+        .output()
+        .expect("run --shutdown");
+    assert_eq!(out.status.code(), Some(2));
+    let _ = std::fs::remove_dir_all(&dir);
+}
