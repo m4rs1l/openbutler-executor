@@ -27,6 +27,7 @@ pub struct ResolvedShell {
     pub dialect: &'static str,
 }
 
+#[cfg(windows)]
 fn on_path(name: &str) -> bool {
     #[cfg(windows)]
     let exe = format!("{name}.exe");
