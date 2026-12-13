@@ -19,7 +19,7 @@
 pub mod credential;
 pub(crate) mod connection;
 pub mod entry;
-pub mod lifecycle;
+pub(crate) mod lifecycle;
 pub mod platform;
 pub mod runner;
 pub mod sandbox;
