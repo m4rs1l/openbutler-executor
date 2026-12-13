@@ -21,6 +21,7 @@ use crate::sandbox::NativeSandbox;
 /// One resolved shell: executable, launcher flags, dialect key
 /// (`powershell` / `cmd` / `posix`) reported at hello so the daemon
 /// generates commands in the dialect this machine will run.
+#[derive(Debug, Clone)]
 pub struct ResolvedShell {
     pub executable: String,
     pub launcher_args: Vec<String>,
@@ -78,22 +79,68 @@ pub fn resolve_shell() -> ResolvedShell {
     }
 }
 
-/// The shell dialect key for the hello frame.
+/// The shell dialect key for the hello frame: the dialect of the
+/// shell runs actually execute under (see [`capability`]).
 pub fn shell_dialect_key() -> &'static str {
-    resolve_shell().dialect
+    capability().shell.dialect
+}
+
+/// The one (boundary, shell) pair this process runs commands
+/// under, probed once at startup and fixed for the process life.
+/// The pair is a capability fact, not a runtime choice: the shell
+/// is the interpreter the chosen boundary can actually spawn
+/// (under MXC that is the unpackaged System32 cmd.exe — packaged
+/// MSIX interpreters are categorically refused by the SDK), and
+/// it is reported at hello so the daemon generates commands in
+/// the dialect that will really run here.
+pub struct Capability {
+    pub boundary: NativeSandbox,
+    pub shell: ResolvedShell,
+}
+
+/// The process capability pair (probed once, cached).
+pub fn capability() -> &'static Capability {
+    static CACHE: std::sync::OnceLock<Capability> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| {
+        let boundary = NativeSandbox::detect();
+        let shell = if boundary == NativeSandbox::Mxc {
+            mxc_shell()
+        } else {
+            resolve_shell()
+        };
+        Capability { boundary, shell }
+    })
+}
+
+/// The interpreter MXC runs accept: the OS-provided cmd.exe at its
+/// absolute System32 path (the official MXC sample shape). MSIX
+/// packaged interpreters (Store pwsh) are refused by the SDK
+/// outright, so they are never MXC shell candidates.
+#[cfg(windows)]
+pub fn mxc_shell() -> ResolvedShell {
+    let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_owned());
+    ResolvedShell {
+        executable: Path::new(&system_root)
+            .join("System32")
+            .join("cmd.exe")
+            .display()
+            .to_string(),
+        launcher_args: vec!["/d".to_owned(), "/c".to_owned()],
+        dialect: "cmd",
+    }
+}
+
+#[cfg(not(windows))]
+pub fn mxc_shell() -> ResolvedShell {
+    resolve_shell()
 }
 
 /// The command line the MXC probe runs: the resolved shell with a
 /// trivial command, built exactly like a real run.
 #[cfg(windows)]
 pub fn mxc_probe_commandline() -> String {
-    let shell = resolve_shell();
-    let mut cmdline = format!("\"{}\"", shell.executable);
-    for flag in &shell.launcher_args {
-        cmdline.push_str(&format!(" \"{flag}\""));
-    }
-    cmdline.push_str(" \"exit 0\"");
-    cmdline
+    let shell = mxc_shell();
+    format!("\"{}\" /d /c exit 0", shell.executable)
 }
 
 /// Incremental output decoder: UTF-8 first with an incomplete tail
@@ -257,7 +304,7 @@ pub async fn run_job(
     stop: Arc<AtomicBool>,
     on_done: impl FnOnce(&str),
 ) {
-    let boundary = NativeSandbox::detect();
+    let boundary = capability().boundary;
     let result = run_job_inner(&job, out_tx, &stop, boundary).await;
     emit_result(out_tx, &result).await;
     on_done(&job.job_id);
@@ -329,7 +376,7 @@ async fn run_spawn(
     scratch: &Path,
     timeout: Duration,
 ) -> JobResult {
-    let shell = resolve_shell();
+    let shell = capability().shell.clone();
     let mut arguments = shell.launcher_args.clone();
     arguments.push(job.command.clone());
 
@@ -553,12 +600,20 @@ async fn run_mxc(
     use mxc_sdk::v1::policy::FilesystemPolicy;
     use mxc_sdk::v1::{ContainerRequest, RunOptions, run};
 
-    let shell = resolve_shell();
-    let mut cmdline = format!("\"{}\"", shell.executable);
-    for flag in &shell.launcher_args {
-        cmdline.push_str(&format!(" \"{flag}\""));
-    }
-    cmdline.push_str(&format!(" \"{}\"", job.command.replace('"', "")));
+    let shell = capability().shell.clone();
+    // The cmd dialect takes the official MXC sample form: quoted
+    // interpreter, /d /c, then the command tail unquoted as one
+    // string (per-argument quoting breaks cmd /c parsing).
+    let cmdline = if shell.dialect == "cmd" {
+        format!("\"{}\" /d /c {}", shell.executable, job.command)
+    } else {
+        let mut cmdline = format!("\"{}\"", shell.executable);
+        for flag in &shell.launcher_args {
+            cmdline.push_str(&format!(" \"{flag}\""));
+        }
+        cmdline.push_str(&format!(" \"{}\"", job.command.replace('"', "")));
+        cmdline
+    };
 
     let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_owned());
     let mut request = ContainerRequest::new(cmdline);
@@ -660,12 +715,14 @@ mod tests {
             let _ = std::fs::remove_dir_all(dir);
             std::fs::create_dir_all(dir).expect("dir");
         }
-        let shell = resolve_shell();
+        let shell = capability().shell.clone();
         let inside = ws.join("inside.txt");
         let evil = outside.join("evil.txt");
         let write_cmd = |target: &std::path::Path| -> String {
             if shell.dialect == "powershell" {
                 format!("Set-Content -LiteralPath '{}' -Value ok", target.display())
+            } else if shell.dialect == "cmd" {
+                format!("echo ok> \"{}\"", target.display())
             } else {
                 format!("printf ok > '{}'", target.display())
             }
@@ -732,7 +789,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("ob-exec-run-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("dir");
         let (tx, mut rx) = mpsc::channel::<Vec<u8>>(16);
-        let shell = resolve_shell();
+        let shell = capability().shell.clone();
         let command = if shell.dialect == "powershell" {
             "Write-Output hello-bridge".to_owned()
         } else {

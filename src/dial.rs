@@ -22,7 +22,7 @@ use tokio::sync::mpsc;
 use crate::PROTOCOL_MAX;
 use crate::PROTOCOL_MIN;
 use crate::credential::{persist_origin_credential, read_credential_token, read_origin_credential};
-use crate::runner::shell_dialect_key;
+use crate::runner::capability;
 
 /// The door the dialer speaks: the local pipe, or the registered
 /// target's WebSocket. Both carry the same newline frames.
@@ -294,7 +294,8 @@ async fn dial_once(data_dir: &Path) -> Result<(), DialFailure> {
         protocol_max: PROTOCOL_MAX,
         executor_version: env!("CARGO_PKG_VERSION").to_owned(),
         capabilities: vec!["cancel".to_owned()],
-        shell: shell_dialect_key().to_owned(),
+        shell: capability().shell.dialect.to_owned(),
+        sandbox: capability().boundary.wire_word().to_owned(),
     };
     let mut hello_request =
         DaemonRequest::new(uuid::Uuid::new_v4().simple().to_string(), EXECUTOR_HELLO);

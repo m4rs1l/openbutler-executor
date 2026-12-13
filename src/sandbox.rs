@@ -74,10 +74,20 @@ fn detect_platform() -> NativeSandbox {
 
 #[cfg(windows)]
 fn detect_platform() -> NativeSandbox {
-    // MXC's build floor: Windows 11 24H2 build 26100+.
-    match windows_build() {
-        Some(build) if build >= 26100 => NativeSandbox::Mxc,
-        _ => NativeSandbox::ApprovalGated,
+    // The SDK support query is the authority (the official MXC
+    // quickstart pattern): ProcessContainer available makes MXC
+    // a candidate; the operational probe then proves a real
+    // spawn under the exact run shape.
+    let support = mxc_sdk::v1::platform_support();
+    if support.is_supported
+        && support
+            .available_methods
+            .iter()
+            .any(|method| method == "processcontainer")
+    {
+        NativeSandbox::Mxc
+    } else {
+        NativeSandbox::ApprovalGated
     }
 }
 
@@ -152,21 +162,6 @@ fn tool_on_path(name: &str) -> bool {
     std::env::var_os("PATH")
         .map(|paths| std::env::split_paths(&paths).any(|dir| dir.join(name).is_file()))
         .unwrap_or(false)
-}
-
-/// The running Windows build number; `None` when unreadable.
-#[cfg(windows)]
-fn windows_build() -> Option<u32> {
-    use std::os::windows::process::CommandExt;
-    let mut command = std::process::Command::new("cmd");
-    command.args(["/c", "ver"]);
-    command.creation_flags(0x0800_0000);
-    let output = command.output().ok()?;
-    let text = String::from_utf8_lossy(&output.stdout);
-    let start = text.find("10.0.")? + "10.0.".len();
-    let rest = &text[start..];
-    let end = rest.find(|ch: char| !ch.is_ascii_digit())?;
-    rest[..end].parse().ok()
 }
 
 /// The bwrap argv for one run: granted roots bind (the workspace

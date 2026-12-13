@@ -147,11 +147,6 @@ async fn the_real_serve_runs_a_command_end_to_end() {
     let endpoint = openbutler_protocol::endpoint::endpoint_for(&dir);
     let origin = machine_id(&dir);
     let workspace = temp_data_dir("ws");
-    let dialect_command = if cfg!(windows) {
-        "Write-Output hello-bridge"
-    } else {
-        "echo hello-bridge"
-    };
 
     let server = bind_pipe(&endpoint.socket_name());
     let mut serve = spawn_serve(&dir);
@@ -167,6 +162,19 @@ async fn the_real_serve_runs_a_command_end_to_end() {
         ["powershell", "cmd", "posix"].contains(&shell),
         "dialect key: {shell}"
     );
+    let sandbox = hello.payload["sandbox"].as_str().expect("sandbox declared");
+    assert!(
+        ["mxc", "bwrap", "seatbelt", "none"].contains(&sandbox),
+        "boundary wire word: {sandbox}"
+    );
+    // The command speaks the dialect the executor declared: under
+    // MXC that is cmd even on a pwsh machine (packaged pwsh cannot
+    // launch in the container).
+    let dialect_command = if shell == "powershell" {
+        "Write-Output hello-bridge"
+    } else {
+        "echo hello-bridge"
+    };
     send(
         &mut writer,
         &response(
