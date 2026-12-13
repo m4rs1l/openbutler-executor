@@ -1,0 +1,85 @@
+//! Seatbelt on macOS: the operational probe, the profile one
+//! run is confined by, and the `sandbox-exec` argv.
+
+use std::path::Path;
+
+#[cfg(target_os = "macos")]
+pub(super) fn seatbelt_operational() -> bool {
+    std::process::Command::new("sandbox-exec")
+        .args(["-p", "(version 1)(allow default)", "/usr/bin/true"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
+}
+
+/// The Seatbelt profile for one run: deny-default, the baseline any
+/// child needs, system reads, the granted roots read-write, no
+/// network. SBPL strings escape backslash, quote and control
+/// characters so a path cannot inject rules (last-match-wins).
+pub fn seatbelt_profile(workspace_root: &Path, scratch_root: &Path) -> String {
+    let quote = |path: &Path| {
+        path.display()
+            .to_string()
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('\n', "\\n")
+            .replace('\r', "\\r")
+            .replace('\t', "\\t")
+    };
+    format!(
+        r#"(version 1)
+(deny default)
+(allow process-fork)
+(allow process-exec)
+(allow signal (target self))
+(allow sysctl-read)
+(allow file-read-metadata)
+(allow mach-lookup
+ (global-name "com.apple.system.notification_center")
+ (global-name "com.apple.system.logger")
+ (global-name "com.apple.distributed_notifications@Uv3")
+ (global-name "com.apple.CoreServices.coreservicesd")
+ (global-name "com.apple.FSEvents"))
+(allow file-read-data (literal "/"))
+(allow file-read*
+ (subpath "/bin")
+ (subpath "/sbin")
+ (subpath "/usr/bin")
+ (subpath "/usr/sbin")
+ (subpath "/usr/lib")
+ (subpath "/usr/libexec")
+ (subpath "/usr/share")
+ (subpath "/System")
+ (subpath "/Library")
+ (subpath "/private/var/db/timezone")
+ (subpath "/private/var/db/dyld")
+ (subpath "/private/var/select")
+ (subpath "/private/etc"))
+(allow file-read* file-write*
+ (literal "/dev/null")
+ (literal "/dev/zero")
+ (literal "/dev/random")
+ (literal "/dev/urandom"))
+(allow file-read* file-write*
+ (subpath "{workspace}"))
+(allow file-read* file-write*
+ (subpath "{scratch}"))
+"#,
+        workspace = quote(workspace_root),
+        scratch = quote(scratch_root),
+    )
+}
+
+/// The `sandbox-exec` invocation for one run.
+pub fn seatbelt_shell_argv(profile: &str, program: &str, args: &[String]) -> Vec<String> {
+    let mut argv = vec![
+        "/usr/bin/sandbox-exec".to_owned(),
+        "-p".to_owned(),
+        profile.to_owned(),
+    ];
+    argv.push(program.to_owned());
+    argv.extend(args.iter().cloned());
+    argv
+}

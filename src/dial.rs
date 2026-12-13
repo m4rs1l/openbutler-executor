@@ -23,7 +23,7 @@ use tokio::sync::mpsc;
 use crate::PROTOCOL_MAX;
 use crate::PROTOCOL_MIN;
 use crate::credential::{persist_origin_credential, read_credential_token, read_origin_credential};
-use crate::runner::capability;
+use crate::shell::capability;
 
 /// The door the dialer speaks: the local pipe, or the registered
 /// target's WebSocket. Both carry the same newline frames.

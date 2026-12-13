@@ -24,6 +24,7 @@ pub mod lifecycle;
 pub mod paths;
 pub mod runner;
 pub mod sandbox;
+pub(crate) mod shell;
 pub mod update;
 
 /// The refusal for a machine that never signed in: no session token
@@ -38,6 +39,3 @@ pub const PROTOCOL_MIN: u32 = openbutler_protocol::job::EXECUTOR_PROTOCOL_VERSIO
 /// See [`PROTOCOL_MIN`].
 pub const PROTOCOL_MAX: u32 = openbutler_protocol::job::EXECUTOR_PROTOCOL_VERSION;
 
-/// The output frame cap: chunks never grow past this many bytes
-/// (char-boundary safe).
-pub(crate) const OUTPUT_CHUNK_BYTES: usize = 4096;
