@@ -256,7 +256,7 @@ async fn emit_output(
     stream: &str,
     text: &str,
     version: u32,
-) {
+) -> bool {
     for chunk in bounded_chunks(text, OUTPUT_CHUNK_BYTES) {
         let output = JobOutput {
             job_id: job_id.to_owned(),
@@ -265,13 +265,82 @@ async fn emit_output(
             chunk,
         };
         let Some(frame) = job_frame(JOB_OUTPUT, &output, version) else {
-            return;
+            return false;
         };
         if out_tx.send(frame).await.is_err() {
-            return;
+            return false;
         }
         *seq += 1;
     }
+    true
+}
+
+/// Moves decoded chunks to the door as output frames in one task.
+/// Backpressure lands here, on the readers' bounded channel: the
+/// wait loop that owns deadline and cancel never blocks on a slow
+/// door, and the child never blocks on a full pipe while its
+/// deadline runs out. When the door is gone the rest is drained
+/// and dropped so readers unblock and end.
+async fn forward_chunks(
+    mut chunk_rx: mpsc::Receiver<(&'static str, String)>,
+    out_tx: mpsc::Sender<Vec<u8>>,
+    job_id: String,
+    version: u32,
+) {
+    let mut seq: u64 = 0;
+    while let Some((stream, text)) = chunk_rx.recv().await {
+        if !emit_output(&out_tx, &job_id, &mut seq, stream, &text, version).await {
+            while chunk_rx.recv().await.is_some() {}
+            return;
+        }
+    }
+}
+
+/// Resolves when the cancel flag flips. The flag is the dial pump's
+/// plain `AtomicBool`, so this is a short poll beside the
+/// event-driven arms: up to 25 ms of cancel latency while a silent
+/// command runs, immediate once output flows.
+async fn stopped(stop: Arc<AtomicBool>) {
+    loop {
+        if stop.load(Ordering::SeqCst) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+/// One pipe reader task: decoded chunks into the bounded channel,
+/// ending at EOF or when the receiver hangs up.
+fn spawn_reader<R>(
+    pipe: Option<R>,
+    stream_name: &'static str,
+    tx: mpsc::Sender<(&'static str, String)>,
+) -> Option<tokio::task::JoinHandle<()>>
+where
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+{
+    let mut pipe = pipe?;
+    Some(tokio::spawn(async move {
+        use tokio::io::AsyncReadExt;
+
+        let mut decoder = ChildOutput::new();
+        let mut buffer = [0u8; 8192];
+        loop {
+            match pipe.read(&mut buffer).await {
+                Ok(0) | Err(_) => break,
+                Ok(count) => {
+                    let text = decoder.push(&buffer[..count]);
+                    if !text.is_empty() && tx.send((stream_name, text)).await.is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+        let tail = decoder.finish();
+        if !tail.is_empty() {
+            let _ = tx.send((stream_name, tail)).await;
+        }
+    }))
 }
 
 async fn emit_result(out_tx: &mpsc::Sender<Vec<u8>>, result: &JobResult, version: u32) {
@@ -388,22 +457,29 @@ async fn run_spawn(
     let (program, arguments, spawn_cwd) =
         wrap(boundary, &shell.executable, arguments, cwd, root, scratch);
 
-    let mut command = std::process::Command::new(&program);
+    let mut command = tokio::process::Command::new(&program);
     command
         .args(&arguments)
         .current_dir(&spawn_cwd)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
     apply_child_env(&mut command, scratch);
+    #[cfg(target_os = "linux")]
+    if boundary == NativeSandbox::Bwrap {
+        // Inside the sandbox the host scratch path does not exist;
+        // the temp roots point at the scratch mount instead.
+        command.env("TMPDIR", "/scratch");
+        command.env("TEMP", "/scratch");
+        command.env("TMP", "/scratch");
+    }
     #[cfg(unix)]
     {
-        use std::os::unix::process::CommandExt;
         command.process_group(0);
     }
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
         command.creation_flags(0x0800_0000);
     }
 
@@ -419,71 +495,65 @@ async fn run_spawn(
     };
     let pid = child.id();
 
-    let (chunk_tx, chunk_rx) = std::sync::mpsc::channel::<(&'static str, String)>();
-    let mut readers = Vec::new();
-    let (Some(stdout_pipe), Some(stderr_pipe)) = (child.stdout.take(), child.stderr.take()) else {
-        return failed_result(
-            &job.job_id,
-            "could not capture the command output".to_owned(),
-            boundary.wire_word(),
-        );
-    };
-    let pipes: [(&'static str, Box<dyn Read + Send>); 2] = [
-        ("stdout", Box::new(stdout_pipe) as Box<dyn Read + Send>),
-        ("stderr", Box::new(stderr_pipe) as Box<dyn Read + Send>),
-    ];
-    for (stream_name, mut pipe) in pipes {
-        let tx = chunk_tx.clone();
-        readers.push(std::thread::spawn(move || {
-            let mut decoder = ChildOutput::new();
-            let mut buffer = [0u8; 8192];
-            loop {
-                match pipe.read(&mut buffer) {
-                    Ok(0) | Err(_) => break,
-                    Ok(count) => {
-                        let text = decoder.push(&buffer[..count]);
-                        if !text.is_empty() {
-                            let _ = tx.send((stream_name, text));
-                        }
-                    }
-                }
-            }
-            let tail = decoder.finish();
-            if !tail.is_empty() {
-                let _ = tx.send((stream_name, tail));
-            }
-        }));
+    // Bounded channel, async readers, one forwarder task: a flooding
+    // child fills at most 64 chunks in memory and then waits on its
+    // pipe, while the select below keeps owning the deadline and
+    // the cancel flag. Nothing here polls output with try_recv.
+    let (chunk_tx, chunk_rx) = mpsc::channel::<(&'static str, String)>(64);
+    let mut reader_tasks = Vec::new();
+    if let Some(task) = spawn_reader(child.stdout.take(), "stdout", chunk_tx.clone()) {
+        reader_tasks.push(task);
+    }
+    if let Some(task) = spawn_reader(child.stderr.take(), "stderr", chunk_tx.clone()) {
+        reader_tasks.push(task);
     }
     drop(chunk_tx);
+    let mut forwarder = tokio::spawn(forward_chunks(
+        chunk_rx,
+        out_tx.clone(),
+        job.job_id.clone(),
+        version,
+    ));
 
-    let mut seq: u64 = 0;
-    let deadline = tokio::time::Instant::now() + timeout;
-    let (state, exit_code) = loop {
-        while let Ok((stream, text)) = chunk_rx.try_recv() {
-            emit_output(out_tx, &job.job_id, &mut seq, stream, &text, version).await;
+    // Exit, deadline and cancel race in one select: whichever lands
+    // first ends the run, and the loser's future is simply dropped.
+    let (state, exit_code) = tokio::select! {
+        status = child.wait() => match status {
+            Ok(status) => ("finished", status.code()),
+            Err(_) => ("failed", None),
+        },
+        _ = tokio::time::sleep(timeout) => {
+            if let Some(pid) = pid {
+                kill_tree(pid);
+            }
+            ("timed_out", None)
         }
-        if stop.load(Ordering::SeqCst) {
-            kill_tree(pid);
-            break ("cancelled", None);
+        _ = stopped(stop.clone()) => {
+            if let Some(pid) = pid {
+                kill_tree(pid);
+            }
+            ("cancelled", None)
         }
-        match child.try_wait() {
-            Ok(Some(status)) => break ("finished", status.code()),
-            Ok(None) => {}
-            Err(_) => break ("failed", None),
-        }
-        if tokio::time::Instant::now() >= deadline {
-            kill_tree(pid);
-            break ("timed_out", None);
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
     };
-    for reader in readers {
-        let _ = reader.join();
+    // Reap when the wait arm lost the race (cached when it won).
+    let _ = child.wait().await;
+
+    // Buffered output drains through the forwarder within a short
+    // grace; anything still holding a pipe after that — a surviving
+    // background descendant — gets the process-group kill, so the
+    // run ends with the shell, never behind its grandchildren.
+    if tokio::time::timeout(Duration::from_millis(300), &mut forwarder)
+        .await
+        .is_err()
+    {
+        if let Some(pid) = pid {
+            kill_tree(pid);
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(1), &mut forwarder).await;
     }
-    while let Ok((stream, text)) = chunk_rx.try_recv() {
-        emit_output(out_tx, &job.job_id, &mut seq, stream, &text, version).await;
+    for reader in reader_tasks {
+        let _ = tokio::time::timeout(Duration::from_millis(100), reader).await;
     }
-    let _ = child.wait();
 
     JobResult {
         job_id: job.job_id.clone(),
@@ -515,13 +585,11 @@ fn wrap(
     #[cfg(target_os = "linux")]
     if boundary == NativeSandbox::Bwrap {
         let argv = crate::sandbox::bwrap_shell_argv(executable, &arguments, cwd, root, scratch);
-        let sandbox_cwd = argv
-            .iter()
-            .position(|arg| arg == "--chdir")
-            .and_then(|index| argv.get(index + 1))
-            .cloned()
-            .unwrap_or_else(|| "/workspace".to_owned());
-        return ("bwrap".to_owned(), argv, PathBuf::from(sandbox_cwd));
+        // The bwrap process itself starts on the host: the argv's
+        // --chdir already selects the in-sandbox working directory,
+        // so the host spawn directory is the real cwd — never the
+        // sandbox-internal path, which does not exist on the host.
+        return ("bwrap".to_owned(), argv, cwd.to_path_buf());
     }
     #[cfg(target_os = "macos")]
     if boundary == NativeSandbox::Seatbelt {
@@ -536,7 +604,7 @@ fn wrap(
 /// The child environment: an explicit allowlist mirroring the MXC
 /// construction. This process's environment never reaches a child
 /// wholesale; temp roots point at the granted scratch tree.
-fn apply_child_env(builder: &mut std::process::Command, scratch: &Path) {
+fn apply_child_env(builder: &mut tokio::process::Command, scratch: &Path) {
     builder.env_clear();
     for key in [
         "PATH",
@@ -664,7 +732,12 @@ async fn run_mxc(
             return failed_result(&job.job_id, format!("MXC: {error}"), "mxc");
         }
     };
-    let (chunk_tx, chunk_rx) = std::sync::mpsc::channel::<(&'static str, String)>();
+    // Bounded channel + blocking readers + one forwarder task: the
+    // same backpressure shape as the plain spawn. Readers block on
+    // `blocking_send` when the door is slow instead of growing an
+    // unbounded std channel, and forwarding never gates the deadline
+    // or cancel checks below.
+    let (chunk_tx, chunk_rx) = mpsc::channel::<(&'static str, String)>(64);
     let mut readers = Vec::new();
     let pipes: [(&'static str, Option<Box<dyn Read + Send>>); 2] = [
         ("stdout", process.take_stdout()),
@@ -672,7 +745,7 @@ async fn run_mxc(
     ];
     for (stream_name, pipe) in pipes {
         let tx = chunk_tx.clone();
-        readers.push(std::thread::spawn(move || {
+        readers.push(tokio::task::spawn_blocking(move || {
             let Some(mut pipe) = pipe else { return };
             let mut decoder = ChildOutput::new();
             let mut buffer = [0u8; 8192];
@@ -681,28 +754,30 @@ async fn run_mxc(
                     Ok(0) | Err(_) => break,
                     Ok(count) => {
                         let text = decoder.push(&buffer[..count]);
-                        if !text.is_empty() {
-                            let _ = tx.send((stream_name, text));
+                        if !text.is_empty() && tx.blocking_send((stream_name, text)).is_err() {
+                            return;
                         }
                     }
                 }
             }
             let tail = decoder.finish();
             if !tail.is_empty() {
-                let _ = tx.send((stream_name, tail));
+                let _ = tx.blocking_send((stream_name, tail));
             }
         }));
     }
     drop(chunk_tx);
+    let mut forwarder = tokio::spawn(forward_chunks(
+        chunk_rx,
+        out_tx.clone(),
+        job.job_id.clone(),
+        version,
+    ));
 
-    let mut seq: u64 = 0;
     let deadline = tokio::time::Instant::now() + timeout;
     let mut timed_out = false;
     let mut cancelled = false;
     let exit_code = loop {
-        while let Ok((stream, text)) = chunk_rx.try_recv() {
-            emit_output(out_tx, &job.job_id, &mut seq, stream, &text, version).await;
-        }
         if stop.load(Ordering::SeqCst) && !cancelled {
             cancelled = true;
             let _ = process.kill();
@@ -718,11 +793,19 @@ async fn run_mxc(
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     };
-    for reader in readers {
-        let _ = reader.join();
+    // The container process is out: give the forwarder a short grace
+    // to flush buffered chunks, then kill once more so anything still
+    // holding a pipe lets go. Readers are awaited only briefly —
+    // never joined unboundedly behind a survivor's pipe.
+    if tokio::time::timeout(Duration::from_millis(300), &mut forwarder)
+        .await
+        .is_err()
+    {
+        let _ = process.kill();
+        let _ = tokio::time::timeout(Duration::from_secs(1), &mut forwarder).await;
     }
-    while let Ok((stream, text)) = chunk_rx.try_recv() {
-        emit_output(out_tx, &job.job_id, &mut seq, stream, &text, version).await;
+    for reader in readers {
+        let _ = tokio::time::timeout(Duration::from_millis(100), reader).await;
     }
 
     let (state, error) = if cancelled {
@@ -775,6 +858,13 @@ mod tests {
         let first = decoder.push(&bytes[..2]);
         let second = decoder.push(&bytes[2..]);
         assert_eq!(first + &second + &decoder.finish(), "a\u{11f}");
+    }
+
+    #[cfg(target_os = "linux")]
+    fn bwrap_on_path() -> bool {
+        std::env::var_os("PATH").is_some_and(|paths| {
+            std::env::split_paths(&paths).any(|dir| dir.join("bwrap").is_file())
+        })
     }
 
     /// The sandbox boundary is real, not a label: a run may write
@@ -860,6 +950,15 @@ mod tests {
             );
             assert_ne!(exit2, Some(0), "outside write must not succeed");
         } else {
+            // On Linux with bubblewrap installed the boundary is not
+            // optional: the probe must detect it. (A probe whose argv
+            // binds no system trees reports `none` on every machine
+            // and silently disables confinement.)
+            #[cfg(target_os = "linux")]
+            assert!(
+                !bwrap_on_path(),
+                "bwrap is installed but the run reported no boundary"
+            );
             eprintln!("SANDBOX no boundary on this machine; confinement not assertable");
         }
         let _ = std::fs::remove_dir_all(&ws);
@@ -908,5 +1007,108 @@ mod tests {
         assert!(saw_output, "output streamed");
         assert!(saw_result, "terminal result sent");
         let _ = std::fs::remove_dir_all(&dir);
+
+        /// Runs one job while a drain task collects every frame, so a
+        /// flooding child never blocks on the (bounded) door channel
+        /// the way the post-hoc try_recv drains used to. Returns the
+        /// concatenated output, the terminal state and the wall time.
+        #[cfg(unix)]
+        async fn run_and_collect(
+            dir: &Path,
+            command: &str,
+            timeout_seconds: u64,
+        ) -> (String, String, std::time::Duration) {
+            let (tx, mut rx) = mpsc::channel::<Vec<u8>>(64);
+            let drain = tokio::spawn(async move {
+                let mut output = String::new();
+                let mut state = String::new();
+                while let Some(frame) = rx.recv().await {
+                    let request: DaemonRequest =
+                        serde_json::from_slice(&frame).expect("frame parses");
+                    match request.action.as_str() {
+                        JOB_OUTPUT => {
+                            if let Some(chunk) =
+                                request.payload.get("chunk").and_then(Value::as_str)
+                            {
+                                output.push_str(chunk);
+                            }
+                        }
+                        JOB_RESULT => {
+                            state = request
+                                .payload
+                                .get("state")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_owned();
+                        }
+                        _ => {}
+                    }
+                }
+                (output, state)
+            });
+            let started = std::time::Instant::now();
+            let job = JobRun {
+                job_id: "job-collect".to_owned(),
+                command: command.to_owned(),
+                cwd: None,
+                workspace_root: dir.display().to_string(),
+                timeout_seconds,
+            };
+            run_job(
+                job,
+                &tx,
+                Arc::new(AtomicBool::new(false)),
+                openbutler_protocol::job::EXECUTOR_PROTOCOL_VERSION,
+                |_| {},
+            )
+            .await;
+            let elapsed = started.elapsed();
+            drop(tx);
+            let (output, state) = drain.await.expect("drain task");
+            (output, state, elapsed)
+        }
+
+        #[cfg(unix)]
+        fn collect_dir(tag: &str) -> PathBuf {
+            let dir = std::env::temp_dir().join(format!("ob-exec-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("dir");
+            dir
+        }
+
+        /// A flooding child is stopped by its deadline: the bounded
+        /// channel backpressures its pipe while the wait loop keeps
+        /// owning the clock. The old unbounded channel plus try_recv
+        /// drain never re-checked the deadline and grew without bound.
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn a_flooding_command_times_out() {
+            let dir = collect_dir("flood");
+            let (_output, state, elapsed) = run_and_collect(&dir, "yes", 1).await;
+            assert_eq!(state, "timed_out");
+            assert!(
+                elapsed < Duration::from_secs(10),
+                "the deadline ended the flood promptly: {elapsed:?}"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        /// A background grandchild inheriting the pipes must not hold
+        /// the run after the shell exits: the run finishes with the
+        /// shell (plus the short drain grace), not with the sleeper.
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn a_background_grandchild_does_not_hold_the_run() {
+            let dir = collect_dir("grandchild");
+            let (output, state, elapsed) =
+                run_and_collect(&dir, "sleep 5 & echo started", 30).await;
+            assert_eq!(state, "finished");
+            assert!(output.contains("started"), "output: {output}");
+            assert!(
+                elapsed < Duration::from_secs(4),
+                "the run ended with the shell, not the sleeper: {elapsed:?}"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }
