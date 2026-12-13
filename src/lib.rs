@@ -16,18 +16,15 @@
 //! client installers, which provision this binary into the shared
 //! bin directory at install time and drive it from there.
 
-pub mod credential;
+pub mod cli;
 pub(crate) mod connection;
-pub mod entry;
+pub(crate) mod credential;
 pub(crate) mod lifecycle;
 pub mod platform;
-pub mod runner;
-pub mod sandbox;
+pub(crate) mod runner;
+pub(crate) mod sandbox;
 pub(crate) mod shell;
 pub(crate) mod update;
-
-
-
 
 /// The platform adapters under their historical flat names:
 /// external callers (installers, the bridge test) keep resolving

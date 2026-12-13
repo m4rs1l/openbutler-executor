@@ -18,10 +18,25 @@ fn program_name() -> String {
         .unwrap_or_else(|| "openbutler-executor".to_owned())
 }
 
+/// Builds the multi-thread runtime the async verbs run on.
+fn block_on<F: std::future::Future>(future: F) -> Result<F::Output, String> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| format!("could not start the executor runtime: {error}"))?;
+    Ok(runtime.block_on(future))
+}
+
 /// Runs one invocation and answers with its exit code.
 pub fn entry_main(args: Vec<String>) -> i32 {
+    entry_main_with_dir(args, crate::paths::data_dir())
+}
+
+/// The dispatch over an explicit data directory (the test seam:
+/// exit classes are pinned without mutating the environment,
+/// which this crate's `unsafe_code = "forbid"` lint rules out).
+fn entry_main_with_dir(args: Vec<String>, data_dir: std::path::PathBuf) -> i32 {
     let name = program_name();
-    let data_dir = crate::paths::data_dir();
     let mut mode = "serve";
     for arg in &args {
         match arg.as_str() {
@@ -106,45 +121,55 @@ pub fn entry_main(args: Vec<String>) -> i32 {
                 eprintln!("{name}: could not locate its own executable");
                 return 1;
             };
-            let runtime = match tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .build()
-            {
-                Ok(runtime) => runtime,
-                Err(error) => {
-                    eprintln!("{name}: could not start the executor runtime: {error}");
-                    return 1;
-                }
-            };
-            match runtime.block_on(crate::update::update(&data_dir, &exe)) {
-                Ok(sentence) => {
+            match block_on(crate::update::update(&data_dir, &exe)) {
+                Ok(Ok(sentence)) => {
                     println!("{sentence}");
                     0
                 }
-                Err(message) => {
+                Ok(Err(message)) | Err(message) => {
                     eprintln!("{name}: {message}");
                     1
                 }
             }
         }
-        _ => {
-            let runtime = match tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .build()
-            {
-                Ok(runtime) => runtime,
-                Err(error) => {
-                    eprintln!("{name}: could not start the executor runtime: {error}");
-                    return 1;
-                }
-            };
-            match runtime.block_on(crate::lifecycle::serve(&data_dir)) {
-                Ok(()) => 0,
-                Err(message) => {
-                    eprintln!("{name}: {message}");
-                    1
-                }
+        _ => match block_on(crate::lifecycle::serve(&data_dir)) {
+            Ok(Ok(())) => 0,
+            Ok(Err(message)) | Err(message) => {
+                eprintln!("{name}: {message}");
+                1
             }
-        }
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::*;
+
+    /// The dispatch exit classes on a clean data directory:
+    /// `--version` answers 0, an unknown flag refuses with 1,
+    /// and `--status` on a directory with no serve reads 2
+    /// (not-running).
+    #[test]
+    fn dispatch_exit_classes_on_a_clean_dir() {
+        let dir = std::env::temp_dir().join(format!("ob-exec-cli-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        assert_eq!(
+            entry_main_with_dir(vec!["--version".to_owned()], dir.clone()),
+            0
+        );
+        assert_eq!(
+            entry_main_with_dir(vec!["--bogus".to_owned()], dir.clone()),
+            1
+        );
+        assert_eq!(
+            entry_main_with_dir(vec!["--status".to_owned()], dir.clone()),
+            2,
+            "a clean dir reads stopped"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
