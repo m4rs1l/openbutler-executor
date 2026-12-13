@@ -279,7 +279,25 @@ fn hostname() -> String {
     sysinfo::System::host_name().unwrap_or_default()
 }
 
-async fn dial_once(data_dir: &Path) -> Result<(), DialFailure> {
+/// Running jobs by id, shared across redials: a job outlives the
+/// connection that delivered it, so its registry must too.
+type JobRegistry = Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>;
+
+/// The registry's current job ids, as one jobs-state snapshot.
+fn snapshot_jobs(registry: &JobRegistry) -> Vec<String> {
+    registry
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .keys()
+        .cloned()
+        .collect()
+}
+
+async fn dial_once(
+    data_dir: &Path,
+    registry: &JobRegistry,
+    jobs_tx: &mpsc::Sender<Vec<String>>,
+) -> Result<(), DialFailure> {
     // The credential fails before any byte leaves.
     let token = read_credential_token(data_dir)
         .ok_or_else(|| DialFailure::Refused(crate::NO_SIGN_IN.to_owned()))?;
@@ -400,8 +418,7 @@ async fn dial_once(data_dir: &Path) -> Result<(), DialFailure> {
             }
         }
     });
-    let registry: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>> =
-        Arc::new(Mutex::new(HashMap::new()));
+    // The registry is shared across redials (see dial_and_subscribe).
     loop {
         let Some(bytes) = reader.recv_frame().await else {
             break;
@@ -423,18 +440,12 @@ async fn dial_once(data_dir: &Path) -> Result<(), DialFailure> {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .insert(run.job_id.clone(), stop.clone());
-                let running: Vec<String> = registry
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .keys()
-                    .cloned()
-                    .collect();
-                if let Err(error) = crate::lifecycle::write_jobs_state(data_dir, &running) {
+                if let Err(error) = jobs_tx.send(snapshot_jobs(registry)).await {
                     eprintln!("openbutler-executor: jobs state not written: {error}");
                 }
                 let out_tx = out_tx.clone();
-                let registry = Arc::clone(&registry);
-                let done_dir = data_dir.to_owned();
+                let registry = Arc::clone(registry);
+                let done_jobs = jobs_tx.clone();
                 tokio::spawn(async move {
                     crate::runner::run_job(run, &out_tx, stop, chosen_version, |job_id| {
                         let remaining = {
@@ -444,11 +455,12 @@ async fn dial_once(data_dir: &Path) -> Result<(), DialFailure> {
                             jobs.remove(job_id);
                             jobs.keys().cloned().collect::<Vec<String>>()
                         };
-                        if let Err(error) =
-                            crate::lifecycle::write_jobs_state(&done_dir, &remaining)
-                        {
-                            eprintln!("openbutler-executor: jobs state not written: {error}");
-                        }
+                        // Full-state snapshot into the single writer.
+                        // try_send because this closure is synchronous
+                        // inside the runner; a dropped intermediate is
+                        // corrected by the next snapshot (start, finish
+                        // and disconnect all send the whole list).
+                        let _ = done_jobs.try_send(remaining);
                     })
                     .await;
                 });
@@ -473,7 +485,11 @@ async fn dial_once(data_dir: &Path) -> Result<(), DialFailure> {
             _ => {}
         }
     }
-    if let Err(error) = crate::lifecycle::write_jobs_state(data_dir, &[]) {
+    // The jobs outlive this connection (they keep running in their
+    // spawned tasks): persist the registry's real snapshot, never an
+    // empty list — update reads this file to learn whether the serve
+    // is busy, and a disconnect must not declare it idle.
+    if let Err(error) = jobs_tx.send(snapshot_jobs(registry)).await {
         eprintln!("openbutler-executor: jobs state not written: {error}");
     }
     drop(out_tx);
@@ -486,20 +502,38 @@ async fn dial_once(data_dir: &Path) -> Result<(), DialFailure> {
 /// pump end (daemon restart) redials from the shortest backoff; a
 /// refusal ends with the daemon's sentence unchanged.
 pub async fn dial_and_subscribe(data_dir: &Path) -> Result<(), String> {
+    // One registry and one jobs-state writer for the whole serve:
+    // jobs outlive any single connection (a daemon restart redials
+    // while they run), and every snapshot — start, finish,
+    // disconnect — serializes through this one writer, so the
+    // staging file can never race itself.
+    let registry: JobRegistry = Arc::new(Mutex::new(HashMap::new()));
+    let (jobs_tx, mut jobs_rx) = mpsc::channel::<Vec<String>>(128);
+    let jobs_dir = data_dir.to_path_buf();
+    let jobs_writer = tokio::spawn(async move {
+        while let Some(running) = jobs_rx.recv().await {
+            if let Err(error) = crate::lifecycle::write_jobs_state(&jobs_dir, &running) {
+                eprintln!("openbutler-executor: jobs state not written: {error}");
+            }
+        }
+    });
     let mut attempt: u32 = 0;
-    loop {
-        match dial_once(data_dir).await {
+    let sentence = loop {
+        match dial_once(data_dir, &registry, &jobs_tx).await {
             Ok(()) => {
                 attempt = 0;
                 tokio::time::sleep(retry_sleep(attempt)).await;
             }
-            Err(DialFailure::Refused(sentence)) => return Err(sentence),
+            Err(DialFailure::Refused(sentence)) => break sentence,
             Err(DialFailure::Unreachable) => {
                 tokio::time::sleep(retry_sleep(attempt)).await;
                 attempt = attempt.saturating_add(1);
             }
         }
-    }
+    };
+    drop(jobs_tx);
+    let _ = jobs_writer.await;
+    Err(sentence)
 }
 
 #[cfg(test)]
