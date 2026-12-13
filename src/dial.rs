@@ -14,7 +14,8 @@ use std::sync::{Arc, Mutex};
 
 use openbutler_protocol::envelope::{DaemonRequest, DaemonResponse};
 use openbutler_protocol::job::{
-    EXECUTOR_HELLO, EXECUTOR_SUBSCRIBE, HelloRequest, JOB_CANCEL, JOB_RUN, JobCancel, JobRun,
+    EXECUTOR_HELLO, EXECUTOR_SUBSCRIBE, ExecutorSubscribeAck, HelloRequest, JOB_CANCEL, JOB_RUN,
+    JobCancel, JobRun,
 };
 use serde_json::Value;
 use tokio::sync::mpsc;
@@ -371,20 +372,21 @@ async fn dial_once(data_dir: &Path) -> Result<(), DialFailure> {
         DialFailure::Refused("The daemon sent an unreadable subscribe answer.".to_owned())
     })?;
     match response {
-        DaemonResponse::Success { result, .. }
-            if result.get("subscribed").and_then(Value::as_bool) == Some(true) =>
-        {
-            if let Some(credential) = result.get("originCredential").and_then(Value::as_str) {
-                persist_origin_credential(data_dir, &origin, credential)
+        DaemonResponse::Success { result, .. } => {
+            let ack: ExecutorSubscribeAck = serde_json::from_value(result).map_err(|_| {
+                DialFailure::Refused("The daemon sent an unreadable subscribe answer.".to_owned())
+            })?;
+            if !ack.subscribed {
+                return Err(DialFailure::Refused(
+                    "The daemon refused the executor subscription.".to_owned(),
+                ));
+            }
+            if let Some(credential) = ack.origin_credential {
+                persist_origin_credential(data_dir, &origin, &credential)
                     .map_err(DialFailure::Refused)?;
             }
         }
         DaemonResponse::Failure { error, .. } => return Err(DialFailure::Refused(error)),
-        _ => {
-            return Err(DialFailure::Refused(
-                "The daemon refused the executor subscription.".to_owned(),
-            ));
-        }
     }
 
     // The pump: jobs write while this loop keeps receiving; a run
