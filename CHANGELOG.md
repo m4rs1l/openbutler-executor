@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-13
+
+### Changed
+
+- Shell resolution delegates to the protocol kernel (one flag
+  table, one auto walk); the probe is PATHEXT-aware and `$SHELL`
+  is checked for existence like the daemon's.
+- The dependency on openbutler-protocol is pinned by git rev, so
+  a clean clone builds without a sibling checkout.
+
+### Fixed
+
+- The MXC command-line builder refuses parts containing a double
+  quote (fail-closed) instead of stripping quotes and running a
+  different command than the daemon sent.
+- `machine.json` identity is claimed by exclusive create, so
+  concurrent first use agrees on one id.
+
 ## [0.1.0] - 2026-12-12
 
 ### Added
