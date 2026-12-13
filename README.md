@@ -1,5 +1,11 @@
 # OpenButler Executor
 
+> [!WARNING]
+> **Pre-release: not ready for use.** The OpenButler ecosystem is not
+> ready yet. The product is not usable in its current state, and no
+> feature is guaranteed to work. Work on a stable release is in
+> progress, and it will be published soon.
+
 The origin executor behind [OpenButler](https://github.com/m4rs1l/openbutler):
 a small standalone binary that runs on the machine where a workspace's
 files live. It is a tool-independent runner bridge. The daemon sends one
