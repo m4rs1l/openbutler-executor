@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 
 use openbutler_protocol::envelope::{DaemonRequest, DaemonResponse};
 use openbutler_protocol::job::{
-    EXECUTOR_HELLO, EXECUTOR_SUBSCRIBE, HelloRequest, JOB_CANCEL, JOB_RUN, JobRun,
+    EXECUTOR_HELLO, EXECUTOR_SUBSCRIBE, HelloRequest, JOB_CANCEL, JOB_RUN, JobCancel, JobRun,
 };
 use serde_json::Value;
 use tokio::sync::mpsc;
@@ -407,6 +407,9 @@ async fn dial_once(data_dir: &Path) -> Result<(), DialFailure> {
         let Ok(request) = serde_json::from_slice::<DaemonRequest>(&bytes) else {
             continue;
         };
+        if request.version != chosen_version {
+            continue;
+        }
         match request.action.as_str() {
             JOB_RUN => {
                 let Ok(run) = serde_json::from_value::<JobRun>(Value::Object(request.payload))
@@ -449,18 +452,14 @@ async fn dial_once(data_dir: &Path) -> Result<(), DialFailure> {
                 });
             }
             JOB_CANCEL => {
-                // The sender names the job in the frame id; a cancel
+                // The job id travels in the typed payload; a cancel
                 // for an unknown or finished job changes nothing.
-                let named = if request.id.is_empty() {
-                    request
-                        .payload
-                        .get("jobId")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_owned()
-                } else {
-                    request.id.clone()
+                let Ok(cancel) =
+                    serde_json::from_value::<JobCancel>(Value::Object(request.payload))
+                else {
+                    continue;
                 };
+                let named = cancel.job_id;
                 if let Some(stop) = registry
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)

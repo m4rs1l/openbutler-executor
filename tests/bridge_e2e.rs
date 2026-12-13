@@ -290,3 +290,107 @@ fn binary_shutdown_on_clean_dir_exits_2() {
     assert_eq!(out.status.code(), Some(2));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A typed cancel stops a running job: the sleep job never
+/// finishes on its own; the result frame must say cancelled.
+#[tokio::test]
+async fn a_typed_cancel_stops_a_running_job() {
+    use openbutler_protocol::job::JobCancel;
+    let dir = temp_data_dir("cancel");
+    write_credential(&dir);
+    let endpoint = openbutler_protocol::endpoint::endpoint_for(&dir);
+    let workspace = temp_data_dir("cancel-ws");
+    let server = bind_pipe(&endpoint.socket_name());
+    let mut serve = spawn_serve(&dir);
+    let (mut reader, mut writer) = accept(server).await;
+
+    let hello = parse(&read_frame(&mut reader).await.expect("hello frame"));
+    let shell = hello.payload["shell"]
+        .as_str()
+        .expect("shell declared")
+        .to_owned();
+    send(
+        &mut writer,
+        &response(
+            &hello.id,
+            true,
+            json!({ "chosenVersion": EXECUTOR_PROTOCOL_VERSION }),
+        ),
+    )
+    .await;
+    let auth = parse(&read_frame(&mut reader).await.expect("auth frame"));
+    send(
+        &mut writer,
+        &response(&auth.id, true, json!({ "authenticated": true })),
+    )
+    .await;
+    let subscribe = parse(&read_frame(&mut reader).await.expect("subscribe frame"));
+    send(
+        &mut writer,
+        &response(&subscribe.id, true, json!({ "subscribed": true })),
+    )
+    .await;
+
+    let sleep_command = match shell.as_str() {
+        "powershell" => "Start-Sleep -Seconds 30",
+        // ping exits instantly under MXC, so duration comes from
+        // iteration count, not one long wait.
+        "cmd" => "for /L %i in (1,1,5000) do ping -n 1 127.0.0.1 >nul",
+        _ => "sleep 30",
+    };
+    let run = JobRun {
+        job_id: "job-cancel-1".to_owned(),
+        command: sleep_command.to_owned(),
+        cwd: None,
+        workspace_root: workspace.display().to_string(),
+        timeout_seconds: 60,
+    };
+    let mut frame = DaemonRequest::new("job-cancel-1", JOB_RUN);
+    frame.version = EXECUTOR_PROTOCOL_VERSION;
+    frame.payload = serde_json::to_value(&run)
+        .expect("run value")
+        .as_object()
+        .expect("object")
+        .clone();
+    let mut bytes = serde_json::to_vec(&frame).expect("run encodes");
+    bytes.push(b'\n');
+    send(&mut writer, &bytes).await;
+
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    let mut cancel = DaemonRequest::new("cancel-1", openbutler_protocol::job::JOB_CANCEL);
+    cancel.version = EXECUTOR_PROTOCOL_VERSION;
+    cancel.payload = serde_json::to_value(JobCancel {
+        job_id: "job-cancel-1".to_owned(),
+    })
+    .expect("cancel value")
+    .as_object()
+    .expect("object")
+    .clone();
+    let mut bytes = serde_json::to_vec(&cancel).expect("cancel encodes");
+    bytes.push(b'\n');
+    send(&mut writer, &bytes).await;
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let result_state: String = loop {
+        let next = tokio::time::timeout(Duration::from_secs(5), read_frame(&mut reader)).await;
+        let frame = next.expect("frame before deadline").expect("frame present");
+        assert!(Instant::now() < deadline, "cancelled result in time");
+        let request = parse(&frame);
+        assert_eq!(request.version, EXECUTOR_PROTOCOL_VERSION);
+        if request.action == JOB_RESULT {
+            assert_eq!(request.payload["jobId"], "job-cancel-1");
+            break request.payload["state"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned();
+        }
+    };
+
+    // Kill the serve before asserting on its answer shape, so a
+    // failed assertion never orphans the child process.
+    let _ = serve.kill();
+    assert_eq!(result_state, "cancelled");
+    let _ = serve.wait();
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&workspace);
+}

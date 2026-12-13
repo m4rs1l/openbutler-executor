@@ -608,7 +608,7 @@ async fn run_mxc(
     version: u32,
 ) -> JobResult {
     use mxc_sdk::v1::policy::FilesystemPolicy;
-    use mxc_sdk::v1::{ContainerRequest, RunOptions, run};
+    use mxc_sdk::v1::{ContainerRequest, SpawnOptions, spawn};
 
     let shell = capability().shell.clone();
     // The cmd dialect takes the official MXC sample form: quoted
@@ -617,12 +617,11 @@ async fn run_mxc(
     let cmdline = if shell.dialect == "cmd" {
         format!("\"{}\" /d /c {}", shell.executable, job.command)
     } else {
-        let mut cmdline = format!("\"{}\"", shell.executable);
-        for flag in &shell.launcher_args {
-            cmdline.push_str(&format!(" \"{flag}\""));
-        }
-        cmdline.push_str(&format!(" \"{}\"", job.command.replace('"', "")));
-        cmdline
+        crate::sandbox::mxc_window_commandline(
+            &shell.executable,
+            &shell.launcher_args,
+            &job.command,
+        )
     };
 
     let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_owned());
@@ -650,42 +649,104 @@ async fn run_mxc(
     ]);
     request.timeout_ms = Some(timeout.as_millis().min(u128::from(u32::MAX)) as u32);
 
-    let execution =
-        tokio::task::spawn_blocking(move || run(request, RunOptions { telemetry: None })).await;
-    let _ = stop;
-    match execution {
-        Ok(Ok(execution)) => {
-            let stdout = String::from_utf8_lossy(&execution.stdout).into_owned();
-            let stderr = String::from_utf8_lossy(&execution.stderr).into_owned();
-            let mut seq: u64 = 0;
-            emit_output(out_tx, &job.job_id, &mut seq, "stdout", &stdout, version).await;
-            emit_output(out_tx, &job.job_id, &mut seq, "stderr", &stderr, version).await;
-            let (state, exit_code, error) = match execution.outcome {
-                mxc_sdk::v1::WaitResult::Exited(code) => ("finished", Some(code), None),
-                _ => (
-                    "timed_out",
-                    None,
-                    Some(format!(
-                        "Command exceeded {} seconds. Cancellation was requested; inspect the target before retrying because external effects may be incomplete.",
-                        timeout.as_secs()
-                    )),
-                ),
-            };
-            JobResult {
-                job_id: job.job_id.clone(),
-                state: state.to_owned(),
-                exit_code,
-                error,
-                boundary: Some("mxc".to_owned()),
-                result: None,
-            }
+    // The cancellable spawn path (SDK guidance: use spawn when the
+    // caller must kill the process while it runs): pipes stream
+    // through the same decoder and chunking as the plain spawn,
+    // and stop/timeout kill the container process tree.
+    let mut process = match spawn(request, SpawnOptions { telemetry: None }) {
+        Ok(process) => process,
+        Err(error) => {
+            return failed_result(&job.job_id, format!("MXC: {error}"), "mxc");
         }
-        Ok(Err(error)) => failed_result(&job.job_id, format!("MXC: {error}"), "mxc"),
-        Err(error) => failed_result(
-            &job.job_id,
-            format!("could not run the command: {error}"),
-            "mxc",
-        ),
+    };
+    let (chunk_tx, chunk_rx) = std::sync::mpsc::channel::<(&'static str, String)>();
+    let mut readers = Vec::new();
+    let pipes: [(&'static str, Option<Box<dyn Read + Send>>); 2] = [
+        ("stdout", process.take_stdout()),
+        ("stderr", process.take_stderr()),
+    ];
+    for (stream_name, pipe) in pipes {
+        let tx = chunk_tx.clone();
+        readers.push(std::thread::spawn(move || {
+            let Some(mut pipe) = pipe else { return };
+            let mut decoder = ChildOutput::new();
+            let mut buffer = [0u8; 8192];
+            loop {
+                match pipe.read(&mut buffer) {
+                    Ok(0) | Err(_) => break,
+                    Ok(count) => {
+                        let text = decoder.push(&buffer[..count]);
+                        if !text.is_empty() {
+                            let _ = tx.send((stream_name, text));
+                        }
+                    }
+                }
+            }
+            let tail = decoder.finish();
+            if !tail.is_empty() {
+                let _ = tx.send((stream_name, tail));
+            }
+        }));
+    }
+    drop(chunk_tx);
+
+    let mut seq: u64 = 0;
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut timed_out = false;
+    let mut cancelled = false;
+    let exit_code = loop {
+        while let Ok((stream, text)) = chunk_rx.try_recv() {
+            emit_output(out_tx, &job.job_id, &mut seq, stream, &text, version).await;
+        }
+        if stop.load(Ordering::SeqCst) && !cancelled {
+            cancelled = true;
+            let _ = process.kill();
+        }
+        if !cancelled && !timed_out && tokio::time::Instant::now() >= deadline {
+            timed_out = true;
+            let _ = process.kill_for_timeout();
+        }
+        match process.try_wait() {
+            Ok(Some(code)) => break Some(code),
+            Ok(None) => {}
+            Err(_) => break None,
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    for reader in readers {
+        let _ = reader.join();
+    }
+    while let Ok((stream, text)) = chunk_rx.try_recv() {
+        emit_output(out_tx, &job.job_id, &mut seq, stream, &text, version).await;
+    }
+
+    let (state, error) = if cancelled {
+        (
+            "cancelled",
+            Some("The run was stopped by the user.".to_owned()),
+        )
+    } else if timed_out {
+        (
+            "timed_out",
+            Some(format!(
+                "Command exceeded {} seconds. Cancellation was requested; inspect the target before retrying because external effects may be incomplete.",
+                timeout.as_secs()
+            )),
+        )
+    } else {
+        ("finished", None)
+    };
+    JobResult {
+        job_id: job.job_id.clone(),
+        state: state.to_owned(),
+        exit_code: if cancelled || timed_out {
+            None
+        } else {
+            exit_code
+        },
+        error,
+        boundary: Some("mxc".to_owned()),
+        result: None,
     }
 }
 

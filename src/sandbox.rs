@@ -157,6 +157,22 @@ fn mxc_operational() -> bool {
         .unwrap_or(false)
 }
 
+#[cfg(windows)]
+pub fn mxc_window_commandline(executable: &str, launcher_args: &[String], command: &str) -> String {
+    let mut cmdline = String::from("\"");
+    cmdline.push_str(executable);
+    cmdline.push('\u{22}');
+    for flag in launcher_args {
+        cmdline.push_str(" \"");
+        cmdline.push_str(flag);
+        cmdline.push('\u{22}');
+    }
+    cmdline.push_str(" \"");
+    cmdline.push_str(&command.replace('\u{22}', ""));
+    cmdline.push('\u{22}');
+    cmdline
+}
+
 #[cfg(target_os = "linux")]
 fn tool_on_path(name: &str) -> bool {
     std::env::var_os("PATH")
