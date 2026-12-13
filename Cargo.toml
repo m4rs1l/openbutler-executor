@@ -20,7 +20,7 @@ expect_used = "deny"
 [dependencies]
 # Local path while the sandbox-field protocol change is unpublished;
 # switches back to the git pin of the published rev at release time.
-openbutler-protocol = { path = "../openbutler-protocol", version = "0.0.13" }
+openbutler-protocol = { git = "https://github.com/m4rs1l/openbutler-protocol", rev = "a416cab71173b58e200c5c65bdc0a68420b0e453", version = "0.0.13" }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 tokio = { version = "1", features = [
