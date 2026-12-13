@@ -4,6 +4,11 @@
 
 use std::path::Path;
 
+/// The refusal for a machine that never signed in: no session token
+/// on disk means there is nothing to authenticate the origin with.
+pub const NO_SIGN_IN: &str =
+    "The executor has no sign-in on this machine. Run openbutler login first.";
+
 /// The stored session token — read before any byte leaves this
 /// machine. A missing or malformed file answers `None` (the dialer
 /// refuses with the fixed no-sign-in sentence).

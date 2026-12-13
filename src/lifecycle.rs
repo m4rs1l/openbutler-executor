@@ -204,7 +204,7 @@ pub async fn serve(data_dir: &Path) -> Result<(), String> {
     // releases it, and the pid file is cleared so the next status
     // reads the truth.
     let _held = file;
-    let result = crate::dial::dial_and_subscribe(data_dir).await;
+    let result = crate::connection::dial_and_subscribe(data_dir).await;
     let _ = std::fs::remove_file(pid_path(data_dir));
     result
 }

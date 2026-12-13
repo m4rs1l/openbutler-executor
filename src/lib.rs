@@ -18,7 +18,7 @@
 
 pub mod autostart;
 pub mod credential;
-pub mod dial;
+pub(crate) mod connection;
 pub mod entry;
 pub mod lifecycle;
 pub mod paths;
@@ -27,15 +27,5 @@ pub mod sandbox;
 pub(crate) mod shell;
 pub mod update;
 
-/// The refusal for a machine that never signed in: no session token
-/// on disk means there is nothing to authenticate the origin with.
-pub const NO_SIGN_IN: &str =
-    "The executor has no sign-in on this machine. Run openbutler login first.";
 
-/// The executor-door wire versions this binary speaks. The daemon
-/// picks the highest common version at hello; no overlap refuses
-/// with the daemon's sentence naming the side to update.
-pub const PROTOCOL_MIN: u32 = openbutler_protocol::job::EXECUTOR_PROTOCOL_VERSION;
-/// See [`PROTOCOL_MIN`].
-pub const PROTOCOL_MAX: u32 = openbutler_protocol::job::EXECUTOR_PROTOCOL_VERSION;
 
