@@ -157,8 +157,23 @@ fn mxc_operational() -> bool {
         .unwrap_or(false)
 }
 
+/// Builds the one MXC command line a run uses. A double quote
+/// anywhere in the parts refuses (`None`): the quoted shape
+/// cannot carry one without altering the text, and silently
+/// stripping quotes would run a different command than the one
+/// that was approved. Callers fail closed on `None`.
 #[cfg(windows)]
-pub fn mxc_window_commandline(executable: &str, launcher_args: &[String], command: &str) -> String {
+pub fn mxc_window_commandline(
+    executable: &str,
+    launcher_args: &[String],
+    command: &str,
+) -> Option<String> {
+    if executable.contains('"')
+        || launcher_args.iter().any(|flag| flag.contains('"'))
+        || command.contains('"')
+    {
+        return None;
+    }
     let mut cmdline = String::from("\"");
     cmdline.push_str(executable);
     cmdline.push('\u{22}');
@@ -168,11 +183,10 @@ pub fn mxc_window_commandline(executable: &str, launcher_args: &[String], comman
         cmdline.push('\u{22}');
     }
     cmdline.push_str(" \"");
-    cmdline.push_str(&command.replace('\u{22}', ""));
+    cmdline.push_str(command);
     cmdline.push('\u{22}');
-    cmdline
+    Some(cmdline)
 }
-
 #[cfg(target_os = "linux")]
 fn tool_on_path(name: &str) -> bool {
     std::env::var_os("PATH")
@@ -316,4 +330,23 @@ pub fn seatbelt_shell_argv(profile: &str, program: &str, args: &[String]) -> Vec
     argv.push(program.to_owned());
     argv.extend(args.iter().cloned());
     argv
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::mxc_window_commandline;
+
+    #[test]
+    fn mxc_commandline_refuses_quotes_instead_of_stripping_them() {
+        let flags = vec!["/d".to_owned(), "/c".to_owned()];
+        assert_eq!(
+            mxc_window_commandline("cmd.exe", &flags, "echo hi").as_deref(),
+            Some("\"cmd.exe\" \"/d\" \"/c\" \"echo hi\"")
+        );
+        assert_eq!(
+            mxc_window_commandline("cmd.exe", &flags, "echo \"hi\""),
+            None,
+            "a quoted command is refused, never silently altered"
+        );
+    }
 }

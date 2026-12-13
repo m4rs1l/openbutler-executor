@@ -29,53 +29,51 @@ pub struct ResolvedShell {
 }
 
 #[cfg(windows)]
-fn on_path(name: &str) -> bool {
-    #[cfg(windows)]
-    let exe = format!("{name}.exe");
-    #[cfg(not(windows))]
-    let exe = name.to_owned();
-    std::env::var_os("PATH")
-        .map(|paths| std::env::split_paths(&paths).any(|dir| dir.join(&exe).is_file()))
-        .unwrap_or(false)
+fn pathext_extensions() -> Vec<String> {
+    std::env::var("PATHEXT")
+        .unwrap_or_else(|_| ".EXE;.CMD;.BAT;.COM".to_owned())
+        .split(';')
+        .filter(|extension| !extension.is_empty())
+        .map(|extension| extension.to_ascii_lowercase())
+        .collect()
+}
+
+/// Whether `name` resolves here: a path as-is, else any PATH entry
+/// holding it (with PATHEXT extensions on Windows). Mirrors the
+/// daemon's stat probe; the decision on top of it is the protocol
+/// kernel's, shared once.
+fn probe(name: &str) -> bool {
+    if name.contains('/') || name.contains('\\') {
+        return Path::new(name).exists();
+    }
+    let Some(paths) = std::env::var_os("PATH") else {
+        return false;
+    };
+    for dir in std::env::split_paths(&paths) {
+        if dir.join(name).exists() {
+            return true;
+        }
+        #[cfg(windows)]
+        for extension in pathext_extensions() {
+            if dir.join(format!("{name}{extension}")).exists() {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// The shell this machine runs commands under: pwsh, else
 /// powershell, else cmd on Windows; `$SHELL`, else `/bin/sh`, on
 /// unix.
 pub fn resolve_shell() -> ResolvedShell {
-    #[cfg(windows)]
-    {
-        for (exe, dialect) in [("pwsh", "powershell"), ("powershell", "powershell")] {
-            if on_path(exe) {
-                return ResolvedShell {
-                    executable: exe.to_owned(),
-                    launcher_args: vec![
-                        "-NoLogo".to_owned(),
-                        "-NoProfile".to_owned(),
-                        "-NonInteractive".to_owned(),
-                        "-Command".to_owned(),
-                    ],
-                    dialect,
-                };
-            }
-        }
-        ResolvedShell {
-            executable: "cmd".to_owned(),
-            launcher_args: vec!["/C".to_owned()],
-            dialect: "cmd",
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        let shell = std::env::var("SHELL")
-            .ok()
-            .filter(|value| !value.is_empty())
-            .unwrap_or_else(|| "/bin/sh".to_owned());
-        ResolvedShell {
-            executable: shell,
-            launcher_args: vec!["-c".to_owned()],
-            dialect: "posix",
-        }
+    let shell_env = std::env::var("SHELL").ok();
+    let auto =
+        openbutler_protocol::shell::resolve_auto(cfg!(windows), shell_env.as_deref(), &probe);
+    ResolvedShell {
+        executable: auto.executable,
+        launcher_args: auto.launcher_args,
+        dialect: auto.dialect,
     }
 }
 
@@ -289,7 +287,6 @@ fn failed_result(job_id: &str, error: String, boundary: &str) -> JobResult {
         exit_code: None,
         error: Some(error),
         boundary: Some(boundary.to_owned()),
-        result: None,
     }
 }
 
@@ -501,7 +498,6 @@ async fn run_spawn(
             _ => None,
         },
         boundary: Some(boundary.wire_word().to_owned()),
-        result: None,
     }
 }
 
@@ -617,13 +613,22 @@ async fn run_mxc(
     let cmdline = if shell.dialect == "cmd" {
         format!("\"{}\" /d /c {}", shell.executable, job.command)
     } else {
-        crate::sandbox::mxc_window_commandline(
+        match crate::sandbox::mxc_window_commandline(
             &shell.executable,
             &shell.launcher_args,
             &job.command,
-        )
+        ) {
+            Some(cmdline) => cmdline,
+            None => {
+                return failed_result(
+                    &job.job_id,
+                    "MXC: the command contains a double quote, which the MXC command-line shape cannot carry without altering it; the run was refused rather than changed."
+                        .to_owned(),
+                    "mxc",
+                );
+            }
+        }
     };
-
     let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_owned());
     let mut request = ContainerRequest::new(cmdline);
     request.filesystem = Some(FilesystemPolicy {
@@ -746,7 +751,6 @@ async fn run_mxc(
         },
         error,
         boundary: Some("mxc".to_owned()),
-        result: None,
     }
 }
 
