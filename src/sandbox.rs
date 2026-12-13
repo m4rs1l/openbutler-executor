@@ -98,21 +98,16 @@ fn detect_platform() -> NativeSandbox {
 
 #[cfg(target_os = "linux")]
 fn bwrap_operational() -> bool {
+    // The probe runs the exact argv shape a real spawn uses
+    // (`bwrap_shell_argv`): a hand-rolled minimal argv binds no system
+    // trees, so `/bin/true` would not exist inside and every machine
+    // would probe as boundary-less. The host working directory is the
+    // temp dir itself — a real host path, never a sandbox-internal one.
     let temp = std::env::temp_dir();
-    let Some(temp) = temp.to_str() else {
-        return false;
-    };
+    let argv = bwrap_shell_argv("/bin/true", &[], &temp, &temp, &temp);
     std::process::Command::new("bwrap")
-        .args([
-            "--bind",
-            temp,
-            temp,
-            "--chdir",
-            temp,
-            "--unshare-all",
-            "--die-with-parent",
-            "/bin/true",
-        ])
+        .args(&argv)
+        .current_dir(&temp)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status()
