@@ -24,7 +24,7 @@ pub mod platform;
 pub mod runner;
 pub mod sandbox;
 pub(crate) mod shell;
-pub mod update;
+pub(crate) mod update;
 
 
 

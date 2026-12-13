@@ -8,31 +8,15 @@
 //! names the other direction).
 
 use std::path::Path;
-use std::time::Duration;
 
-use sha2::{Digest, Sha256};
+use download::{RELEASES_DOWNLOAD, fetch_verified, latest_tag, platform_asset};
+use install::{
+    extract_executor, make_executable, restore_binary, spawn_serve, swap_binary, version_probe,
+    wait_running,
+};
 
-/// Where executor releases live (the latest-release API resolves
-/// the tag).
-const RELEASES_API: &str =
-    "https://api.github.com/repos/m4rs1l/openbutler-executor/releases/latest";
-const RELEASES_DOWNLOAD: &str = "https://github.com/m4rs1l/openbutler-executor/releases/download";
-
-/// The executor-only asset name for one release tag.
-fn platform_asset(tag: &str) -> String {
-    let os = match std::env::consts::OS {
-        "linux" => "linux",
-        "macos" => "darwin",
-        "windows" => "windows",
-        other => other,
-    };
-    let arch = match std::env::consts::ARCH {
-        "x86_64" => "amd64",
-        "aarch64" => "arm64",
-        other => other,
-    };
-    format!("openbutler-executor-{tag}-{os}-{arch}.tar.gz")
-}
+pub(crate) mod download;
+pub(crate) mod install;
 
 /// Updates this executor in place. Returns the sentence the caller
 /// prints.
@@ -49,26 +33,6 @@ pub async fn update(data_dir: &Path, exe: &Path) -> Result<String, String> {
     let bare = tag.strip_prefix('v').unwrap_or(&tag).to_owned();
     let base = format!("{RELEASES_DOWNLOAD}/{tag}");
     update_from(data_dir, exe, &base, &platform_asset(&bare), &bare).await
-}
-
-async fn latest_tag(client: &reqwest::Client) -> Result<String, String> {
-    let text = client
-        .get(RELEASES_API)
-        .send()
-        .await
-        .map_err(|error| format!("could not read the latest release: {error}"))?
-        .error_for_status()
-        .map_err(|error| format!("could not read the latest release: {error}"))?
-        .text()
-        .await
-        .map_err(|error| format!("could not read the latest release: {error}"))?;
-    let value: serde_json::Value =
-        serde_json::from_str(&text).map_err(|_| "could not read the latest release".to_owned())?;
-    value
-        .get("tag_name")
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_owned)
-        .ok_or_else(|| "the latest release carried no tag".to_owned())
 }
 
 /// The update flow against an explicit release directory (the test
@@ -138,173 +102,6 @@ pub async fn update_from(
             }
             Err("The updated executor did not start; the previous build was restored.".to_owned())
         }
-    }
-}
-
-/// The started binary must report the expected version before the
-/// update counts as applied.
-fn version_probe(exe: &Path, expected_version: &str) -> Result<(), String> {
-    let output = std::process::Command::new(exe)
-        .arg("--version")
-        .output()
-        .map_err(|error| format!("could not run the updated executor: {error}"))?;
-    let text = String::from_utf8_lossy(&output.stdout);
-    if text.contains(expected_version) {
-        Ok(())
-    } else {
-        Err(format!(
-            "the updated executor reports `{text}`, expected version {expected_version}"
-        ))
-    }
-}
-
-/// Downloads the asset and its `SHA256SUMS`, refusing on any
-/// checksum mismatch before a byte is extracted.
-async fn fetch_verified(
-    client: &reqwest::Client,
-    base_url: &str,
-    asset_name: &str,
-) -> Result<Vec<u8>, String> {
-    let base = base_url.trim_end_matches('/');
-    let sums = client
-        .get(format!("{base}/SHA256SUMS"))
-        .send()
-        .await
-        .map_err(|error| format!("could not fetch SHA256SUMS: {error}"))?
-        .error_for_status()
-        .map_err(|error| format!("could not fetch SHA256SUMS: {error}"))?
-        .bytes()
-        .await
-        .map_err(|error| format!("could not fetch SHA256SUMS: {error}"))?;
-    let sums_text = String::from_utf8_lossy(&sums);
-    let expected = sums_text
-        .lines()
-        .find_map(|line| {
-            let mut parts = line.split_whitespace();
-            match (parts.next(), parts.next()) {
-                (Some(hash), Some(name)) if name == asset_name => Some(hash.to_owned()),
-                _ => None,
-            }
-        })
-        .ok_or_else(|| format!("SHA256SUMS does not list {asset_name}."))?;
-    let bytes = client
-        .get(format!("{base}/{asset_name}"))
-        .send()
-        .await
-        .map_err(|error| format!("could not fetch {asset_name}: {error}"))?
-        .error_for_status()
-        .map_err(|error| format!("could not fetch {asset_name}: {error}"))?
-        .bytes()
-        .await
-        .map_err(|error| format!("could not fetch {asset_name}: {error}"))?;
-    let actual: String = Sha256::digest(&bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
-    if !actual.eq_ignore_ascii_case(&expected) {
-        return Err(format!(
-            "checksum mismatch for {asset_name} (expected {expected}, got {actual})."
-        ));
-    }
-    Ok(bytes.to_vec())
-}
-
-/// Extracts the executor binary from the verified tar.gz asset.
-fn extract_executor(asset: &[u8], staged: &Path) -> Result<(), String> {
-    let decoder = flate2::read::GzDecoder::new(asset);
-    let mut archive = tar::Archive::new(decoder);
-    for entry in archive
-        .entries()
-        .map_err(|error| format!("could not read the executor asset: {error}"))?
-    {
-        let mut entry =
-            entry.map_err(|error| format!("could not read the executor asset: {error}"))?;
-        let is_executor = entry
-            .path()
-            .ok()
-            .and_then(|path| path.file_name().map(|n| n.to_string_lossy().into_owned()))
-            .map(|name| name == "openbutler-executor" || name == "openbutler-executor.exe")
-            .unwrap_or(false);
-        if is_executor {
-            entry
-                .unpack(staged)
-                .map_err(|error| format!("could not stage the executor binary: {error}"))?;
-            return Ok(());
-        }
-    }
-    Err("the executor asset does not contain the executor binary.".to_owned())
-}
-
-/// Starts the serve detached, the way a client spawns it.
-fn spawn_serve(exe: &Path, data_dir: &Path) -> Result<std::process::Child, String> {
-    let mut command = std::process::Command::new(exe);
-    command
-        .env("OPENBUTLER_DATA_DIR", data_dir)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        command.process_group(0);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x0800_0000);
-    }
-    command.spawn().map_err(|error| error.to_string())
-}
-
-/// Polls status until the serve reports running (5s budget).
-fn wait_running(data_dir: &Path) -> Result<(), String> {
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    loop {
-        if matches!(
-            crate::lifecycle::status(data_dir),
-            crate::lifecycle::LifecycleStatus::Running(_)
-        ) {
-            return Ok(());
-        }
-        if std::time::Instant::now() >= deadline {
-            return Err("the executor did not come up".to_owned());
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-}
-
-/// Moves `staged` into place at `exe`, keeping the previous binary
-/// beside it as `.old` and returning that backup path. The rename
-/// works even while the old binary runs (Windows locks the running
-/// image against overwrite, not against rename-away).
-fn swap_binary(exe: &Path, staged: &Path) -> Result<std::path::PathBuf, String> {
-    let backup = exe.with_extension("old");
-    let _ = std::fs::remove_file(&backup);
-    std::fs::rename(exe, &backup)
-        .map_err(|error| format!("could not set the old binary aside: {error}"))?;
-    if let Err(error) = std::fs::rename(staged, exe) {
-        let _ = std::fs::rename(&backup, exe);
-        return Err(format!("could not install the new binary: {error}"));
-    }
-    Ok(backup)
-}
-
-fn restore_binary(exe: &Path, backup: &Path) {
-    let _ = std::fs::remove_file(exe);
-    let _ = std::fs::rename(backup, exe);
-}
-
-fn make_executable(path: &Path) -> Result<(), String> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
-            .map_err(|error| error.to_string())
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-        Ok(())
     }
 }
 
