@@ -6,6 +6,11 @@ license = "Apache-2.0"
 description = "The OpenButler origin executor: a tool-independent runner bridge. The daemon sends one command; the executor runs it under its OS-native sandbox and streams the output back."
 default-run = "openbutler-executor"
 
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+
 [[bin]]
 name = "openbutler-executor"
 path = "src/main.rs"
