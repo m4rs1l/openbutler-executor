@@ -231,6 +231,10 @@ async fn the_real_serve_runs_a_command_end_to_end() {
         let frame = next.expect("frame before deadline").expect("frame present");
         assert!(Instant::now() < deadline, "result frame in time");
         let request = parse(&frame);
+        // Regression pin: every job frame must carry the negotiated
+        // executor-door version; the daemon pump drops unstamped
+        // frames and the job would hang to timeout.
+        assert_eq!(request.version, EXECUTOR_PROTOCOL_VERSION);
         if request.action == JOB_OUTPUT {
             assert_eq!(request.payload["jobId"], "job-bridge-1");
             if let Some(chunk) = request.payload["chunk"].as_str() {

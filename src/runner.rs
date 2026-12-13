@@ -225,9 +225,10 @@ fn system_code_page() -> u16 {
 
 /// One chunk frame as the wire spells it (camelCase payload
 /// flattened into the envelope, newline-delimited).
-fn job_frame<T: Serialize>(action: &str, payload: &T) -> Option<Vec<u8>> {
+fn job_frame<T: Serialize>(action: &str, payload: &T, version: u32) -> Option<Vec<u8>> {
     let value = serde_json::to_value(payload).ok()?;
     let mut frame = DaemonRequest::new(uuid::Uuid::new_v4().simple().to_string(), action);
+    frame.version = version;
     frame.payload = value.as_object()?.clone();
     let mut bytes = serde_json::to_vec(&frame).ok()?;
     bytes.push(b'\n');
@@ -256,6 +257,7 @@ async fn emit_output(
     seq: &mut u64,
     stream: &str,
     text: &str,
+    version: u32,
 ) {
     for chunk in bounded_chunks(text, OUTPUT_CHUNK_BYTES) {
         let output = JobOutput {
@@ -264,7 +266,7 @@ async fn emit_output(
             stream: stream.to_owned(),
             chunk,
         };
-        let Some(frame) = job_frame(JOB_OUTPUT, &output) else {
+        let Some(frame) = job_frame(JOB_OUTPUT, &output, version) else {
             return;
         };
         if out_tx.send(frame).await.is_err() {
@@ -274,8 +276,8 @@ async fn emit_output(
     }
 }
 
-async fn emit_result(out_tx: &mpsc::Sender<Vec<u8>>, result: &JobResult) {
-    if let Some(frame) = job_frame(JOB_RESULT, result) {
+async fn emit_result(out_tx: &mpsc::Sender<Vec<u8>>, result: &JobResult, version: u32) {
+    if let Some(frame) = job_frame(JOB_RESULT, result, version) {
         let _ = out_tx.send(frame).await;
     }
 }
@@ -302,11 +304,12 @@ pub async fn run_job(
     job: JobRun,
     out_tx: &mpsc::Sender<Vec<u8>>,
     stop: Arc<AtomicBool>,
+    version: u32,
     on_done: impl FnOnce(&str),
 ) {
     let boundary = capability().boundary;
-    let result = run_job_inner(&job, out_tx, &stop, boundary).await;
-    emit_result(out_tx, &result).await;
+    let result = run_job_inner(&job, out_tx, &stop, boundary, version).await;
+    emit_result(out_tx, &result, version).await;
     on_done(&job.job_id);
 }
 
@@ -315,6 +318,7 @@ async fn run_job_inner(
     out_tx: &mpsc::Sender<Vec<u8>>,
     stop: &Arc<AtomicBool>,
     boundary: NativeSandbox,
+    version: u32,
 ) -> JobResult {
     let root = match std::fs::canonicalize(&job.workspace_root) {
         Ok(root) if root.is_dir() => root,
@@ -359,10 +363,13 @@ async fn run_job_inner(
 
     #[cfg(windows)]
     if boundary == NativeSandbox::Mxc {
-        return run_mxc(job, out_tx, &root, &cwd, &scratch, timeout, stop).await;
+        return run_mxc(job, out_tx, &root, &cwd, &scratch, timeout, stop, version).await;
     }
 
-    run_spawn(job, out_tx, stop, boundary, &cwd, &root, &scratch, timeout).await
+    run_spawn(
+        job, out_tx, stop, boundary, version, &cwd, &root, &scratch, timeout,
+    )
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -371,6 +378,7 @@ async fn run_spawn(
     out_tx: &mpsc::Sender<Vec<u8>>,
     stop: &Arc<AtomicBool>,
     boundary: NativeSandbox,
+    version: u32,
     cwd: &Path,
     root: &Path,
     scratch: &Path,
@@ -455,7 +463,7 @@ async fn run_spawn(
     let deadline = tokio::time::Instant::now() + timeout;
     let (state, exit_code) = loop {
         while let Ok((stream, text)) = chunk_rx.try_recv() {
-            emit_output(out_tx, &job.job_id, &mut seq, stream, &text).await;
+            emit_output(out_tx, &job.job_id, &mut seq, stream, &text, version).await;
         }
         if stop.load(Ordering::SeqCst) {
             kill_tree(pid);
@@ -476,7 +484,7 @@ async fn run_spawn(
         let _ = reader.join();
     }
     while let Ok((stream, text)) = chunk_rx.try_recv() {
-        emit_output(out_tx, &job.job_id, &mut seq, stream, &text).await;
+        emit_output(out_tx, &job.job_id, &mut seq, stream, &text, version).await;
     }
     let _ = child.wait();
 
@@ -588,6 +596,7 @@ fn kill_tree(pid: u32) {
 /// omitted (denied by default); the workspace and scratch trees
 /// are the only granted writes.
 #[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
 async fn run_mxc(
     job: &JobRun,
     out_tx: &mpsc::Sender<Vec<u8>>,
@@ -596,6 +605,7 @@ async fn run_mxc(
     scratch: &Path,
     timeout: Duration,
     stop: &Arc<AtomicBool>,
+    version: u32,
 ) -> JobResult {
     use mxc_sdk::v1::policy::FilesystemPolicy;
     use mxc_sdk::v1::{ContainerRequest, RunOptions, run};
@@ -648,8 +658,8 @@ async fn run_mxc(
             let stdout = String::from_utf8_lossy(&execution.stdout).into_owned();
             let stderr = String::from_utf8_lossy(&execution.stderr).into_owned();
             let mut seq: u64 = 0;
-            emit_output(out_tx, &job.job_id, &mut seq, "stdout", &stdout).await;
-            emit_output(out_tx, &job.job_id, &mut seq, "stderr", &stderr).await;
+            emit_output(out_tx, &job.job_id, &mut seq, "stdout", &stdout, version).await;
+            emit_output(out_tx, &job.job_id, &mut seq, "stderr", &stderr, version).await;
             let (state, exit_code, error) = match execution.outcome {
                 mxc_sdk::v1::WaitResult::Exited(code) => ("finished", Some(code), None),
                 _ => (
@@ -739,7 +749,14 @@ mod tests {
                     workspace_root: ws.display().to_string(),
                     timeout_seconds: 30,
                 };
-                run_job(job, &tx, Arc::new(AtomicBool::new(false)), |_| {}).await;
+                run_job(
+                    job,
+                    &tx,
+                    Arc::new(AtomicBool::new(false)),
+                    openbutler_protocol::job::EXECUTOR_PROTOCOL_VERSION,
+                    |_| {},
+                )
+                .await;
                 let mut boundary = String::new();
                 let mut state = String::new();
                 let mut exit_code = None;
@@ -802,7 +819,14 @@ mod tests {
             workspace_root: dir.display().to_string(),
             timeout_seconds: 30,
         };
-        run_job(job, &tx, Arc::new(AtomicBool::new(false)), |_| {}).await;
+        run_job(
+            job,
+            &tx,
+            Arc::new(AtomicBool::new(false)),
+            openbutler_protocol::job::EXECUTOR_PROTOCOL_VERSION,
+            |_| {},
+        )
+        .await;
         let mut saw_output = false;
         let mut saw_result = false;
         while let Ok(frame) = rx.try_recv() {

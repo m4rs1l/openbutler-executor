@@ -431,7 +431,7 @@ async fn dial_once(data_dir: &Path) -> Result<(), DialFailure> {
                 let registry = Arc::clone(&registry);
                 let done_dir = data_dir.to_owned();
                 tokio::spawn(async move {
-                    crate::runner::run_job(run, &out_tx, stop, |job_id| {
+                    crate::runner::run_job(run, &out_tx, stop, chosen_version, |job_id| {
                         let remaining = {
                             let mut jobs = registry
                                 .lock()
