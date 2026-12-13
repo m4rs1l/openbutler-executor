@@ -16,12 +16,11 @@
 //! client installers, which provision this binary into the shared
 //! bin directory at install time and drive it from there.
 
-pub mod autostart;
 pub mod credential;
 pub(crate) mod connection;
 pub mod entry;
 pub mod lifecycle;
-pub mod paths;
+pub mod platform;
 pub mod runner;
 pub mod sandbox;
 pub(crate) mod shell;
@@ -29,3 +28,9 @@ pub mod update;
 
 
 
+
+/// The platform adapters under their historical flat names:
+/// external callers (installers, the bridge test) keep resolving
+/// `paths::` and `autostart::` at the crate root.
+pub use platform::autostart;
+pub use platform::paths;
