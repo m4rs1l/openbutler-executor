@@ -6,11 +6,12 @@
 
 pub(crate) mod definitions;
 pub(crate) mod process;
+pub(crate) mod verbs;
 
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use openbutler_protocol::envelope::DaemonRequest;
 use openbutler_protocol::job::{HostOpen, HostedServerInfo};
@@ -26,11 +27,12 @@ struct SessionEntry {
     stop: Arc<AtomicBool>,
 }
 
-/// The hosted sessions of one serve: definitions loaded at dial
-/// time (a definitions change lands on the next redial) and the
-/// live processes keyed by relay session id.
+/// The hosted sessions of one serve: definitions reload at every
+/// subscribe (a definitions change lands on the next dial without
+/// a restart; live sessions keep the processes they spawned with)
+/// and the live processes keyed by relay session id.
 pub(crate) struct HostedSessions {
-    definitions: Vec<HostedDefinition>,
+    definitions: RwLock<Vec<HostedDefinition>>,
     inner: Mutex<HashMap<String, SessionEntry>>,
 }
 
@@ -38,14 +40,28 @@ impl HostedSessions {
     /// Loads this machine's definitions and starts with no sessions.
     pub fn load(data_dir: &Path) -> Arc<Self> {
         Arc::new(Self {
-            definitions: load_definitions(data_dir),
+            definitions: RwLock::new(load_definitions(data_dir)),
             inner: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// Re-reads the definitions file and answers what subscribe
+    /// reports, so a writer on this machine takes effect at the
+    /// next dial without restarting the serve.
+    pub fn reload(&self, data_dir: &Path) -> Vec<HostedServerInfo> {
+        let fresh = load_definitions(data_dir);
+        *self
+            .definitions
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = fresh;
+        self.infos()
     }
 
     /// What subscribe reports: ids and transports only.
     pub fn infos(&self) -> Vec<HostedServerInfo> {
         self.definitions
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .iter()
             .map(|definition| HostedServerInfo {
                 id: definition.id.clone(),
@@ -64,7 +80,14 @@ impl HostedSessions {
         out_tx: &mpsc::Sender<Vec<u8>>,
         version: u32,
     ) -> Result<String, String> {
-        let Some(definition) = self.definitions.iter().find(|d| d.id == open.server_id) else {
+        let definition = {
+            let definitions = self
+                .definitions
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            definitions.iter().find(|d| d.id == open.server_id).cloned()
+        };
+        let Some(definition) = definition else {
             return Err(format!(
                 "Unknown hosted server \"{}\" on this machine.",
                 open.server_id
@@ -98,7 +121,7 @@ impl HostedSessions {
         }
         // One live process per session id: a reopen ends the last.
         self.close(&open.session_id);
-        let spawned = spawn_hosted(definition, &root, &cwd, &open.session_id, out_tx, version)?;
+        let spawned = spawn_hosted(&definition, &root, &cwd, &open.session_id, out_tx, version)?;
         let boundary = spawned.boundary.to_owned();
         self.inner
             .lock()

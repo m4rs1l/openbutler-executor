@@ -166,6 +166,181 @@ pub fn load_definitions(data_dir: &Path) -> Vec<HostedDefinition> {
     out
 }
 
+/// Servers one machine may host; the daemon's per-account cap,
+/// mirrored so neither store looks unbounded beside the other.
+pub const MAX_HOSTED_SERVERS: usize = 16;
+
+/// Why a definitions write refused. The wire name is the code a
+/// caller renders its own sentence from — this module never
+/// composes user-facing text beyond the message, and never knows
+/// any caller's command syntax.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostedWriteError {
+    /// An HTTP-family server was offered for local hosting: only
+    /// processes this machine spawns belong in this file.
+    HttpNotSupported,
+    /// The candidate definition (or the file) failed the same
+    /// closed-schema parse the loader applies at serve time.
+    Invalid(String),
+    /// The id is already defined on this machine.
+    AlreadyExists(String),
+    /// No definition carries the id being removed.
+    NotFound(String),
+    /// The per-machine cap is reached.
+    LimitReached,
+    /// The file could not be read or written.
+    Io(String),
+}
+
+impl HostedWriteError {
+    /// The stable machine-readable code for this refusal.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::HttpNotSupported => "http_not_supported_here",
+            Self::Invalid(_) => "invalid_definition",
+            Self::AlreadyExists(_) => "already_exists",
+            Self::NotFound(_) => "not_found",
+            Self::LimitReached => "limit_reached",
+            Self::Io(_) => "io_error",
+        }
+    }
+
+    /// The factual message behind the code (no caller syntax in it).
+    pub fn message(&self) -> String {
+        match self {
+            Self::HttpNotSupported => {
+                "only stdio servers host locally; HTTP servers are remote processes".to_owned()
+            }
+            Self::Invalid(reason) => reason.clone(),
+            Self::AlreadyExists(id) => format!("hosted server \"{id}\" is already defined"),
+            Self::NotFound(id) => {
+                format!("hosted server \"{id}\" is not defined on this machine")
+            }
+            Self::LimitReached => {
+                format!("this machine hosts at most {MAX_HOSTED_SERVERS} MCP servers")
+            }
+            Self::Io(reason) => reason.clone(),
+        }
+    }
+}
+
+/// The definitions document as a YAML value map: existing entries
+/// this build does not understand ride along untouched on a
+/// rewrite, so a hand edit ahead of this binary is never dropped
+/// by an unrelated add.
+fn load_document(data_dir: &Path) -> Result<serde_json::Map<String, Value>, HostedWriteError> {
+    let path = definitions_path(data_dir);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(serde_json::Map::new());
+        }
+        Err(error) => return Err(HostedWriteError::Io(error.to_string())),
+    };
+    if text.trim().is_empty() {
+        return Ok(serde_json::Map::new());
+    }
+    let parsed: Value = serde_saphyr::from_str_with_options(
+        &text,
+        serde_saphyr::options! { strict_booleans: true },
+    )
+    .map_err(|error| {
+        HostedWriteError::Invalid(format!("definitions file does not parse: {error}"))
+    })?;
+    match parsed {
+        Value::Object(map) => Ok(map),
+        Value::Null => Ok(serde_json::Map::new()),
+        _ => Err(HostedWriteError::Invalid(
+            "definitions file must be a mapping".to_owned(),
+        )),
+    }
+}
+
+fn save_document(
+    data_dir: &Path,
+    document: &serde_json::Map<String, Value>,
+) -> Result<(), HostedWriteError> {
+    std::fs::create_dir_all(data_dir).map_err(|error| HostedWriteError::Io(error.to_string()))?;
+    let text = serde_saphyr::to_string_with_options(
+        &Value::Object(document.clone()),
+        serde_saphyr::ser_options! {
+            indent_step: 2,
+            folded_wrap_chars: 120,
+        },
+    )
+    .map_err(|error| HostedWriteError::Io(error.to_string()))?;
+    let staging = definitions_path(data_dir).with_extension("yaml.tmp");
+    std::fs::write(&staging, text).map_err(|error| HostedWriteError::Io(error.to_string()))?;
+    std::fs::rename(&staging, definitions_path(data_dir))
+        .map_err(|error| HostedWriteError::Io(error.to_string()))
+}
+
+/// The wire value one definition writes as — the exact shape
+/// [`parse_definition`] reads back.
+fn definition_value(definition: &HostedDefinition) -> Value {
+    let mut record = serde_json::Map::new();
+    record.insert("transport".to_owned(), Value::String("stdio".to_owned()));
+    record.insert(
+        "command".to_owned(),
+        Value::String(definition.command.clone()),
+    );
+    record.insert(
+        "args".to_owned(),
+        Value::Array(definition.args.iter().cloned().map(Value::String).collect()),
+    );
+    record.insert(
+        "env".to_owned(),
+        Value::Object(
+            definition
+                .env_refs
+                .iter()
+                .map(|(name, reference)| (name.clone(), Value::String(reference.clone())))
+                .collect(),
+        ),
+    );
+    if let Some(cwd) = &definition.cwd {
+        record.insert("cwd".to_owned(), Value::String(cwd.clone()));
+    }
+    Value::Object(record)
+}
+
+/// Adds one definition through the loader's own validation and
+/// rewrites the file atomically. Existing entries ride along.
+pub fn add_definition(
+    data_dir: &Path,
+    definition: &HostedDefinition,
+) -> Result<(), HostedWriteError> {
+    let value = definition_value(definition);
+    // The write path validates through the read path's parser, so
+    // a definition that could not load at serve time can never be
+    // written here either.
+    if parse_definition(&definition.id, &value).is_none() {
+        return Err(HostedWriteError::Invalid(format!(
+            "hosted server \"{}\" does not pass this machine's definition rules",
+            definition.id
+        )));
+    }
+    let mut document = load_document(data_dir)?;
+    if document.contains_key(&definition.id) {
+        return Err(HostedWriteError::AlreadyExists(definition.id.clone()));
+    }
+    if document.len() >= MAX_HOSTED_SERVERS {
+        return Err(HostedWriteError::LimitReached);
+    }
+    document.insert(definition.id.clone(), value);
+    save_document(data_dir, &document)
+}
+
+/// Removes one definition; an unknown id is a refusal, not a
+/// silent success.
+pub fn remove_definition(data_dir: &Path, id: &str) -> Result<(), HostedWriteError> {
+    let mut document = load_document(data_dir)?;
+    if document.remove(id).is_none() {
+        return Err(HostedWriteError::NotFound(id.to_owned()));
+    }
+    save_document(data_dir, &document)
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]

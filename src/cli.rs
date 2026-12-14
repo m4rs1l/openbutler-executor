@@ -36,6 +36,9 @@ pub fn entry_main(args: Vec<String>) -> i32 {
 /// exit classes are pinned without mutating the environment,
 /// which this crate's `unsafe_code = "forbid"` lint rules out).
 fn entry_main_with_dir(args: Vec<String>, data_dir: std::path::PathBuf) -> i32 {
+    if args.first().map(|arg| arg.as_str()) == Some("mcp") {
+        return crate::hosted::verbs::run_mcp_verb(&args[1..], &data_dir);
+    }
     let name = program_name();
     let mut mode = "serve";
     for arg in &args {

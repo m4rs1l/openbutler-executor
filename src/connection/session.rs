@@ -153,7 +153,7 @@ pub(super) async fn dial_once(
     )
     .with(
         "hostedServers",
-        serde_json::to_value(hosted.infos()).unwrap_or(serde_json::Value::Null),
+        serde_json::to_value(hosted.reload(data_dir)).unwrap_or(serde_json::Value::Null),
     );
     subscribe.version = chosen_version;
     if let Some(credential) = read_origin_credential(data_dir, &origin) {
