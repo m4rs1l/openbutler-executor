@@ -1,0 +1,477 @@
+{
+  "files": {
+    "scripts/release-notes.sh": {
+      "loc": 40,
+      "page": "base/scripts/INDEX.md",
+      "sha256": "ee6fa39de6c5120ce75bbf337a9bee6085d49062f0160358a1b229f119809547"
+    },
+    "src/cli.rs": {
+      "loc": 171,
+      "page": "base/src/cli.md",
+      "sha256": "826dde898d8493168441c97dcf8979648fd6f5d86a37ca468adede619dffd2c0"
+    },
+    "src/connection/connect.rs": {
+      "loc": 49,
+      "page": "base/src/connection/INDEX.md",
+      "sha256": "6a586bd8196275fe76ce54f2fe263cbb1190042c843578fadc7a7c7c3059fb34"
+    },
+    "src/connection/mod.rs": {
+      "loc": 86,
+      "page": "base/src/connection/INDEX.md",
+      "sha256": "7974d3e5705e8ff3084d9a55fd5369eb2b80e2496bd04d5f14c58d85e2c39b12"
+    },
+    "src/connection/session.rs": {
+      "loc": 319,
+      "page": "base/src/connection/session.md",
+      "sha256": "7c8cd9fe2bfd6b66617dac9ce10d130b20986c8e87636a1e96fe119625b18325"
+    },
+    "src/connection/transport.rs": {
+      "loc": 181,
+      "page": "base/src/connection/transport.md",
+      "sha256": "5bc527641a7dab9e4fa6302b60994c86495a9e8ea88a3a0d2931f5544664b62d"
+    },
+    "src/credential.rs": {
+      "loc": 84,
+      "page": "base/src/INDEX.md",
+      "sha256": "cc8c2be41a23bd683ffde7c83c1af1262be12b05c8abede9921e6686498ad9c0"
+    },
+    "src/hosted/definitions.rs": {
+      "loc": 593,
+      "page": "base/src/hosted/definitions.md",
+      "sha256": "1576fb62afd2749bf93f80c8d0903486020304708d998ef314f24b43e82e9471"
+    },
+    "src/hosted/mod.rs": {
+      "loc": 214,
+      "page": "base/src/hosted/mod.md",
+      "sha256": "592b5058abecaa963672e49b67d781b5d4790826b3a1da1f55f9dd0c28ed4d0f"
+    },
+    "src/hosted/process.rs": {
+      "loc": 855,
+      "page": "base/src/hosted/process.md",
+      "sha256": "f9cb6ee9fb3c730323011c54ea7ea844fc6f0d630f69cec42af21015191d2c1f"
+    },
+    "src/hosted/verbs.rs": {
+      "loc": 338,
+      "page": "base/src/hosted/verbs.md",
+      "sha256": "b2e539d642d42916cf0056b9109f6daec57be16e8831bc6cad5d50aef539f3b0"
+    },
+    "src/lib.rs": {
+      "loc": 32,
+      "page": "base/src/INDEX.md",
+      "sha256": "10cfe0815ac8a227d48738744c446ba0ed51069d7b53616ac764cae58841ba64"
+    },
+    "src/lifecycle/mod.rs": {
+      "loc": 13,
+      "page": "base/src/lifecycle/INDEX.md",
+      "sha256": "2f16347b83b83f4cbe4c6167552b6814abe80f0897cc85915a2969c0d1e9a864"
+    },
+    "src/lifecycle/probe.rs": {
+      "loc": 43,
+      "page": "base/src/lifecycle/INDEX.md",
+      "sha256": "ad35aa663da340bec9113e280107da12a005a7b048d26b385d66187078f739bc"
+    },
+    "src/lifecycle/serve.rs": {
+      "loc": 77,
+      "page": "base/src/lifecycle/INDEX.md",
+      "sha256": "f6c4ccfae3910230f76bc3fb9164e209ecd4fb2e0b25460dadfce80adfd15873"
+    },
+    "src/lifecycle/state.rs": {
+      "loc": 101,
+      "page": "base/src/lifecycle/INDEX.md",
+      "sha256": "6b71698bce9a93f3e8c33300b7a125ebcb616fce2858f5ea870ece794d120e50"
+    },
+    "src/main.rs": {
+      "loc": 10,
+      "page": "base/src/INDEX.md",
+      "sha256": "728e8d29072e4e3494ee0f6d6a6ff825015d92969841f83cd0af91629ac1f7ae"
+    },
+    "src/platform/autostart/linux.rs": {
+      "loc": 68,
+      "page": "base/src/platform/autostart/INDEX.md",
+      "sha256": "7f395efb00d27b02a8bdd8e167537d4731eca897f7d46c9e25087fe288512c24"
+    },
+    "src/platform/autostart/macos.rs": {
+      "loc": 72,
+      "page": "base/src/platform/autostart/INDEX.md",
+      "sha256": "fd1268e5c30b0e23654a76fc33368ed0880b31d4f4e4b69eccf96ee5f3589a59"
+    },
+    "src/platform/autostart/mod.rs": {
+      "loc": 79,
+      "page": "base/src/platform/autostart/INDEX.md",
+      "sha256": "5ad9aa2c64f9dde2701345879424cdc9e00df2c85d5ff7eb047c73ef4622be77"
+    },
+    "src/platform/autostart/unsupported.rs": {
+      "loc": 16,
+      "page": "base/src/platform/autostart/INDEX.md",
+      "sha256": "931a55da8e45915592987b8642aedb14370d21a29b6199e421e2eb49ec240946"
+    },
+    "src/platform/autostart/windows.rs": {
+      "loc": 79,
+      "page": "base/src/platform/autostart/INDEX.md",
+      "sha256": "d42dfbd77f6371135ff65a3697157487563ee45cbf29629b5e23d6bbc0a29c06"
+    },
+    "src/platform/machine_id.rs": {
+      "loc": 105,
+      "page": "base/src/platform/INDEX.md",
+      "sha256": "5a08338ae2f07b135cc5f07736157c72e79600d5d0b56de854c8d1cee7503bd5"
+    },
+    "src/platform/mod.rs": {
+      "loc": 8,
+      "page": "base/src/platform/INDEX.md",
+      "sha256": "c6b465f77041105de8bf8e52da65b493de45b20458b0daa13cbb654ec1dc5c6d"
+    },
+    "src/platform/paths.rs": {
+      "loc": 69,
+      "page": "base/src/platform/INDEX.md",
+      "sha256": "397a22328818e39084673112c13fd2679a5007cb8b75d5bba72fd1188c1bcd29"
+    },
+    "src/platform/process.rs": {
+      "loc": 74,
+      "page": "base/src/platform/INDEX.md",
+      "sha256": "7453f7ff01fdf4c019fb709741c0942565856615da4ee504240f887a68864166"
+    },
+    "src/runner/framing.rs": {
+      "loc": 107,
+      "page": "base/src/runner/INDEX.md",
+      "sha256": "9ccc34b024a7f77ab0fee85318af6f342ea8b3d70ff7860c6fe23929a1911f80"
+    },
+    "src/runner/mod.rs": {
+      "loc": 267,
+      "page": "base/src/runner/mod.md",
+      "sha256": "5c3b55a54e5cd906c370d6fc4f57c712f836968b1ca14602e7db4c2fabde0471"
+    },
+    "src/runner/mxc_run.rs": {
+      "loc": 199,
+      "page": "base/src/runner/mxc_run.md",
+      "sha256": "671f3c8f10f944ce49e52656d0e222cb95ac9b332189fff621838fd3b94cddd6"
+    },
+    "src/runner/output.rs": {
+      "loc": 123,
+      "page": "base/src/runner/INDEX.md",
+      "sha256": "54c896fe0f56c0e930f388cf73048404825bdb77688acdded9b3cab8638e7f61"
+    },
+    "src/runner/spawn.rs": {
+      "loc": 307,
+      "page": "base/src/runner/spawn.md",
+      "sha256": "0d583c315393ee8f9ecda9bc4fdbdd4fdcdb5c8d37fb5a44d05d2388cdc22abe"
+    },
+    "src/sandbox/bwrap.rs": {
+      "loc": 96,
+      "page": "base/src/sandbox/INDEX.md",
+      "sha256": "9e2e59e25064fdbfc650132ef0b80c817b1396caea5366de27a57468e02e9537"
+    },
+    "src/sandbox/mod.rs": {
+      "loc": 100,
+      "page": "base/src/sandbox/INDEX.md",
+      "sha256": "2420254e90663e9b9226617efd3d9ec97a5ee81687c25522bc954f3190a50297"
+    },
+    "src/sandbox/mxc.rs": {
+      "loc": 94,
+      "page": "base/src/sandbox/INDEX.md",
+      "sha256": "3038727bae15df86ac84548708787b7549a29ccda2299ff7e78661a07d4a8be0"
+    },
+    "src/sandbox/seatbelt.rs": {
+      "loc": 82,
+      "page": "base/src/sandbox/INDEX.md",
+      "sha256": "7ddf58acce2c2d1da0361073fd6ac1d9f870a9c5595851fc6ad7189aa488c057"
+    },
+    "src/shell/capability.rs": {
+      "loc": 34,
+      "page": "base/src/shell/INDEX.md",
+      "sha256": "6be733a6434dee70695d06555386a9a6793e2f4c28c664e3d6ed2ae07f0f7608"
+    },
+    "src/shell/mod.rs": {
+      "loc": 4,
+      "page": "base/src/shell/INDEX.md",
+      "sha256": "c4c811a36a987ef410b41b8c7ac5ccf3dc8a6e94df1300e31bec2d103bc6bf06"
+    },
+    "src/shell/resolve.rs": {
+      "loc": 60,
+      "page": "base/src/shell/INDEX.md",
+      "sha256": "1e2f2e26d88fdbd14933623d6658a67a89d086068ea8854777c8d7747e4184c4"
+    },
+    "src/update/download.rs": {
+      "loc": 94,
+      "page": "base/src/update/INDEX.md",
+      "sha256": "d0a24d67f05552cff50d5cf3c8f8daf219ccfc51edc4ed5708bfb2e20eb829e3"
+    },
+    "src/update/install.rs": {
+      "loc": 113,
+      "page": "base/src/update/INDEX.md",
+      "sha256": "0ad573b8c94e2d746e230b53f568a804f1fbeb513173b98060c75a3417cf0d95"
+    },
+    "src/update/mod.rs": {
+      "loc": 237,
+      "page": "base/src/update/mod.md",
+      "sha256": "e61ca07c3e62d481a4c829637ebf6b7b5bf075acb60c78e5c808ecdbfea7b056"
+    },
+    "tests/bridge_e2e.rs": {
+      "loc": 921,
+      "page": "base/tests/INDEX.md",
+      "sha256": "3cdca3bfb0d9ea3c82c6773592b30122ad43dc2e5e5724bedc2ab42d118cc7ed"
+    },
+    "tests/fixtures/hosted-echo.mjs": {
+      "loc": 19,
+      "page": "base/tests/fixtures/INDEX.md",
+      "sha256": "90ecb0eb898153289eab9e4778b22e723040a51a280b161bec20cb205ef5c160"
+    },
+    "tests/fixtures/hosted-http.mjs": {
+      "loc": 24,
+      "page": "base/tests/fixtures/INDEX.md",
+      "sha256": "de1fb1b234750b720a6eaabea8857111d24f2db739e06983901738ed5f83cb82"
+    }
+  },
+  "format": 1,
+  "last_commit": "0e54bc5",
+  "pages": {
+    "base/scripts/INDEX.md": {
+      "generated_at": "2026-12-14",
+      "sources": [
+        "scripts"
+      ],
+      "summary_sha256": "6bb0a94c2fc6f36baa73f38369137fc188bfd242b2a577b93184e56d8416b72d"
+    },
+    "base/src/INDEX.md": {
+      "generated_at": "2026-12-14",
+      "sources": [
+        "src"
+      ],
+      "summary_sha256": "b536ec3253094cb2d25b841d217a54293327dc00cec55fbbee6d383a0647f55b"
+    },
+    "base/src/cli.md": {
+      "generated_at": "2026-12-14",
+      "sources": [
+        "src/cli.rs"
+      ],
+      "summary_sha256": "0bbf0600deaba282603c226eac34ebdc00b6453199eedd50cc90100b1b46f4aa"
+    },
+    "base/src/connection/INDEX.md": {
+      "generated_at": "2026-12-14",
+      "sources": [
+        "src/connection"
+      ],
+      "summary_sha256": "84aec97ca5992c424637ae563b6454ad4e97925fd58d6d4f0b180c011101e04e"
+    },
+    "base/src/connection/session.md": {
+      "generated_at": "2026-12-14",
+      "sources": [
+        "src/connection/session.rs"
+      ],
+      "summary_sha256": "03c92b1ebf3617e3822038c266f154e2e1ce3714cb7ad0a69f00b39d62dcab4c"
+    },
+    "base/src/connection/transport.md": {
+      "generated_at": "2026-12-14",
+      "sources": [
+        "src/connection/transport.rs"
+      ],
+      "summary_sha256": "d8b8020ea5a4bedb71ae131193f0386aed88dcefa52c305736202f69cf1d666f"
+    },
+    "base/src/hosted/definitions.md": {
+      "generated_at": "2026-12-14",
+      "sources": [
+        "src/hosted/definitions.rs"
+      ],
+      "summary_sha256": "c3442298517acfbfd1ce7bbdace3ef4292466cbd0b8031b3d73fbc83b82b3b1c"
+    },
+    "base/src/hosted/mod.md": {
+      "generated_at": "2026-12-14",
+      "sources": [
+        "src/hosted/mod.rs"
+      ],
+      "summary_sha256": "91a44fb8fdfc9294c4bb40d47e646d630b9ee001c8af232f94a1941c37486d49"
+    },
+    "base/src/hosted/process.md": {
+      "generated_at": "2026-12-14",
+      "sources": [
+        "src/hosted/process.rs"
+      ],
+      "summary_sha256": "508aef1e612b02b63047f0e26a2237a014036fcf25413fac6c21caebbe20b558"
+    },
+    "base/src/hosted/verbs.md": {
+      "generated_at": "2026-12-14",
+      "sources": [
+        "src/hosted/verbs.rs"
+      ],
+      "summary_sha256": "bb71226b48d90d8d88564cc4bcff7973c5b3d20ba5150e30df2d5989516e47d9"
+    },
+    "base/src/lifecycle/INDEX.md": {
+      "generated_at": "2026-12-14",
+      "sources": [
+        "src/lifecycle"
+      ],
+      "summary_sha256": "f9d8977230e1411447eff4986826b4430bcbbc59240024005d45a9ab79f92644"
+    },
+    "base/src/platform/INDEX.md": {
+      "generated_at": "2026-12-14",
+      "sources": [
+        "src/platform"
+      ],
+      "summary_sha256": "e8203191c4be448a5c950bda8ce7e9c500de4fc4731b7d8c160ed9e68f7db54e"
+    },
+    "base/src/platform/autostart/INDEX.md": {
+      "generated_at": "2026-12-14",
+      "sources": [
+        "src/platform/autostart"
+      ],
+      "summary_sha256": "e00526360dddf42d3b83898ff63af8ea598e849417fe38f7728fe3bbbe4289cb"
+    },
+    "base/src/runner/INDEX.md": {
+      "generated_at": "2026-12-14",
+      "sources": [
+        "src/runner"
+      ],
+      "summary_sha256": "d3ee7de15f6839772fd7684bab862377411c0626685f2bd096ada4cd7f70e3c6"
+    },
+    "base/src/runner/mod.md": {
+      "generated_at": "2026-12-14",
+      "sources": [
+        "src/runner/mod.rs"
+      ],
+      "summary_sha256": "e8d604831ca9aad0ad725db19ce870e0c43b4cc425349dd9cf62c6153d6604df"
+    },
+    "base/src/runner/mxc_run.md": {
+      "generated_at": "2026-12-14",
+      "sources": [
+        "src/runner/mxc_run.rs"
+      ],
+      "summary_sha256": "43f938092b28e7a2653be58da240bc2729c28a80a241b93bf520d300ed0cbe40"
+    },
+    "base/src/runner/spawn.md": {
+      "generated_at": "2026-12-14",
+      "sources": [
+        "src/runner/spawn.rs"
+      ],
+      "summary_sha256": "86929337d893db13c42a769cb4eeed635fa13e217e1e4788209fb64f27118a2a"
+    },
+    "base/src/sandbox/INDEX.md": {
+      "generated_at": "2026-12-14",
+      "sources": [
+        "src/sandbox"
+      ],
+      "summary_sha256": "53d0116bff7d7358e3b1089bb9454f6aac133d052ee48d0d7bed8d45cb88281a"
+    },
+    "base/src/shell/INDEX.md": {
+      "generated_at": "2026-12-14",
+      "sources": [
+        "src/shell"
+      ],
+      "summary_sha256": "ec1397737bf757f71bafa4fb23977b5ecd9d50ea95915e626d1ddbb5e9060721"
+    },
+    "base/src/update/INDEX.md": {
+      "generated_at": "2026-12-14",
+      "sources": [
+        "src/update"
+      ],
+      "summary_sha256": "aa1d89a6ba54dfe3b2fe80808a483171bf589e846ba7d6fb54b7f89cd1d99c9c"
+    },
+    "base/src/update/mod.md": {
+      "generated_at": "2026-12-14",
+      "sources": [
+        "src/update/mod.rs"
+      ],
+      "summary_sha256": "06516c8eff10dca91397ede534c19a65e1eecc3b77d786a9dba4a0ccc52f1cbe"
+    },
+    "base/tests/INDEX.md": {
+      "generated_at": "2026-12-14",
+      "sources": [
+        "tests"
+      ],
+      "summary_sha256": "7694c85da149c9cb145d1d0fdfe79a1f3c1a96aead414ecc88356c6afec81309"
+    },
+    "base/tests/fixtures/INDEX.md": {
+      "generated_at": "2026-12-14",
+      "sources": [
+        "tests/fixtures"
+      ],
+      "summary_sha256": "cfa75b25b2120d96a05a3514b98fe0792c348bc439a0b098c67e26a038862a45"
+    },
+    "crosscut/build-test-deploy.md": {
+      "generated_at": "2026-12-14",
+      "sources": [
+        "Cargo.toml",
+        "Cargo.lock",
+        ".github/workflows/release.yml",
+        "scripts/release-notes.sh",
+        "CHANGELOG.md"
+      ],
+      "summary_sha256": "3916511c96efc65fa99decabc017b0f65528c0d021103fba1e8a98af1ca067ec"
+    },
+    "crosscut/config-env.md": {
+      "generated_at": "2026-12-14",
+      "sources": [
+        "src/hosted/process.rs",
+        "src/platform/paths.rs",
+        "src/runner/mod.rs",
+        "src/runner/mxc_run.rs",
+        "src/runner/spawn.rs",
+        "src/sandbox/bwrap.rs",
+        "src/sandbox/mxc.rs",
+        "src/shell/resolve.rs",
+        "src/update/mod.rs",
+        "tests/fixtures/hosted-http.mjs"
+      ],
+      "summary_sha256": "01d3d77ccf98d6136482f95dce7887d31b5a3a291a7e9e37cb2a57022d9ce9f7"
+    },
+    "crosscut/data-models.md": {
+      "generated_at": "2026-12-14",
+      "sources": [
+        "src/hosted/definitions.rs",
+        "src/hosted/mod.rs",
+        "src/hosted/process.rs",
+        "src/shell/capability.rs",
+        "src/shell/resolve.rs",
+        "src/connection/session.rs",
+        "src/connection/transport.rs",
+        "src/runner/output.rs",
+        "src/sandbox/mod.rs",
+        "src/lifecycle/probe.rs",
+        "src/lifecycle/state.rs",
+        "src/platform/autostart/mod.rs"
+      ],
+      "summary_sha256": "05df80d2e0dfe0878e808f62d55b324305c7f065c218a15c6de27afc56c82a95"
+    },
+    "crosscut/events-jobs.md": {
+      "generated_at": "2026-12-14",
+      "sources": [
+        "src/connection/mod.rs",
+        "src/connection/session.rs",
+        "src/hosted/mod.rs",
+        "src/hosted/verbs.rs",
+        "src/lifecycle/serve.rs",
+        "src/lifecycle/state.rs",
+        "src/runner/mod.rs"
+      ],
+      "summary_sha256": "c58d703c4752bd55bce5c4fc0111b8ab85cd0314f1283b74bbe14c54023d1ca6"
+    },
+    "crosscut/external-services.md": {
+      "generated_at": "2026-12-14",
+      "sources": [
+        "src/update/download.rs",
+        "src/update/mod.rs",
+        "src/connection/connect.rs",
+        "src/connection/session.rs",
+        "src/hosted/definitions.rs",
+        "src/hosted/process.rs",
+        "src/sandbox/bwrap.rs",
+        "src/sandbox/seatbelt.rs",
+        "src/sandbox/mxc.rs",
+        "src/runner/spawn.rs"
+      ],
+      "summary_sha256": "cd92911d60b6d589407c69e1e7548d7289f8ec7640b73d9ca277a9b05c7478e2"
+    },
+    "glossary.md": {
+      "generated_at": "2026-12-14",
+      "sources": [
+        "."
+      ],
+      "summary_sha256": "f528bffdade2c2b229dbb148793039723ec0a591337a4837d3c17186152f1789"
+    },
+    "overview.md": {
+      "generated_at": "2026-12-14",
+      "sources": [
+        "."
+      ],
+      "summary_sha256": "45dea3a4e48735d9c6f46c1a7e36fb8184742ce4db09ed096033223d0a7d78f3"
+    }
+  }
+}

@@ -1,0 +1,8 @@
+#!/bin/sh
+# atlas: warn when the handbook went stale after a merge. Never block.
+if [ -f .atlas/codebase/INDEX.md ]; then
+  if command -v atlas >/dev/null 2>&1; then
+    atlas stale || true
+  fi
+fi
+exit 0

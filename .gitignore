@@ -1,2 +1,5 @@
 /target
 *.log
+.atlas/state/progress.json
+.atlas/state/logs/
+.atlas/state/survey.json

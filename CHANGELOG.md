@@ -5,6 +5,36 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.2] - 2026-12-14
+
+### Added
+
+- HTTP origin servers: an `http` definition dials its address
+  (plain HTTP or TLS, web roots plus an optional private CA
+  bundle) and relays raw bytes; locally resolved header values
+  are injected at the first request head and never leave this
+  machine.
+- Local MCP definition writer verbs (`mcp list|add|remove`) with
+  coded refusals; definitions reload at every subscribe and
+  carry a config hash so changed definitions reopen sessions.
+
+### Fixed
+
+- Job frames are stamped with the negotiated executor-door
+  version (v3), and cancellation is a typed payload the pump
+  honors at that version.
+- Linux confinement actually engages: the bwrap probe now runs
+  the real shell argv, the host working directory is correct,
+  and temp roots point inside the sandbox.
+- Flood and background-grandchild runs can no longer starve the
+  deadline check or block a worker: bounded channels, one
+  forwarder, process-group kill after a short drain grace.
+  The MXC path is cancellable through the SDK spawn handle and
+  enables the UI policy so USER32-importing workloads
+  initialize inside the container.
+- Jobs-state writes are serialized through one writer and never
+  report an empty list while jobs run.
+
 ## [Unreleased]
 
 ## [0.1.1] - 2026-12-13

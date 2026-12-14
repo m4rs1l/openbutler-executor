@@ -1,0 +1,4 @@
+* text=auto eol=lf
+.atlas/codebase/** linguist-generated
+.atlas/state/manifest.json linguist-generated
+.atlas/state/plan.json linguist-generated

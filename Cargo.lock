@@ -1205,7 +1205,7 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
 name = "openbutler-executor"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "base64 0.23.1",
  "codepage",
@@ -1235,8 +1235,8 @@ dependencies = [
 
 [[package]]
 name = "openbutler-protocol"
-version = "0.1.0"
-source = "git+https://github.com/m4rs1l/openbutler-protocol?rev=0f3e85f65adb03a561b69785dab0547c8bfcccf0#0f3e85f65adb03a561b69785dab0547c8bfcccf0"
+version = "0.1.1"
+source = "git+https://github.com/m4rs1l/openbutler-protocol?rev=ad98b2467fabd871a2eebdd24b6d54bf101b994f#ad98b2467fabd871a2eebdd24b6d54bf101b994f"
 dependencies = [
  "schemars",
  "serde",

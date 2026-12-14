@@ -1,0 +1,17 @@
+name: atlas-stale
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  stale:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7
+        with:
+          repository: m4rs1l/atlas
+          path: atlas-skill
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: python3 "$(find atlas-skill -name atlas_main.py -print -quit)" stale --ci

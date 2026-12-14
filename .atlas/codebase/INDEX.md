@@ -1,0 +1,44 @@
+# openbutler-executor atlas index
+format: 1 | commit: 0e54bc5 | pages: 30 | coverage: 100.0% of source files
+
+## Map
+<!-- atlas:map:start -->
+- [Overview](overview.md) — what openbutler-executor is, components, how they fit, where to start.
+- [Glossary](glossary.md) — domain terms (door, job, hosted definition, capability) with defining files.
+- `base/src/` — connection, runner, sandbox, shell, hosted, lifecycle, platform, update (`base/src/INDEX.md`).
+- `base/tests/` — integration suites and fixtures (`base/tests/INDEX.md`).
+- `base/scripts/` — release-notes script (`base/scripts/INDEX.md`).
+- Crosscut: [Data models](crosscut/data-models.md), [Events and jobs](crosscut/events-jobs.md), [Configuration and environment](crosscut/config-env.md), [External services](crosscut/external-services.md), [Build, test, and deploy](crosscut/build-test-deploy.md).
+<!-- atlas:map:end -->
+
+## Catalog
+base/scripts/INDEX.md | scripts directory | scripts | kw: scripts, directory, index, release-notes, release | scripts directory: 0 pages, 1 grouped files.
+base/src/INDEX.md | src directory | src | kw: src, directory, index, executor, persist_origin_credential | src directory: credential, lib and main grouped here; connection, hosted, runner, sandbox, shell, lifecycle, platform and update have their own pages.
+base/src/cli.md | entry_main | src/cli.rs | kw: entry_main, cli, src, version, status | src/cli.rs (rust, 171 LOC): defines entry_main.
+base/src/connection/INDEX.md | src/connection directory | src/connection | kw: src/connection, directory, connection, index, door | src/connection directory: door dial and protocol constants grouped here; session and transport have their own pages.
+base/src/connection/session.md | DialFailure | src/connection/session.rs | kw: DialFailure, retry_sleep, JobRegistry, dial_once, session, src, connection | src/connection/session.rs (rust, 319 LOC): defines DialFailure, retry_sleep, JobRegistry.
+base/src/connection/transport.md | Door | src/connection/transport.rs | kw: Door, DoorWriter, DoorReader, recv_frame, split_door, send_frame, transport, src, connection | src/connection/transport.rs (rust, 181 LOC): defines Door, DoorWriter, DoorReader.
+base/src/hosted/definitions.md | HostedDefinition | src/hosted/definitions.rs | kw: HostedDefinition, HostedKind, transport, url, config_hash, definitions_path, load_definitions, MAX_HOSTED_SERVERS, HostedWriteError, code, message, add_definition, remove_definition, definitions, src | src/hosted/definitions.rs (rust, 593 LOC): defines HostedDefinition, HostedKind, transport.
+base/src/hosted/mod.md | HostedSessions | src/hosted/mod.rs | kw: HostedSessions, load, reload, infos, open, input, close, close_all, host_frame, mod, src, hosted | src/hosted/mod.rs (rust, 214 LOC): defines HostedSessions, load, reload.
+base/src/hosted/process.md | InputSender | src/hosted/process.rs | kw: InputSender, send, Spawned, spawn_hosted, process, src, hosted | src/hosted/process.rs (rust, 855 LOC): defines InputSender, send, Spawned.
+base/src/hosted/verbs.md | run_mcp_verb | src/hosted/verbs.rs | kw: run_mcp_verb, verbs, src, hosted, mcp | src/hosted/verbs.rs (rust, 338 LOC): defines run_mcp_verb.
+base/src/lifecycle/INDEX.md | src/lifecycle directory | src/lifecycle | kw: src/lifecycle, directory, lifecycle, index, serve | src/lifecycle directory: 0 pages, 4 grouped files.
+base/src/platform/INDEX.md | src/platform directory | src/platform | kw: src/platform, directory, platform, index, data_dir | src/platform directory: paths, machine id and process helpers grouped here; autostart has its own page.
+base/src/platform/autostart/INDEX.md | src/platform/autostart directory | src/platform/autostart | kw: src/platform/autostart, directory, autostart, index, sign-in | src/platform/autostart directory: 0 pages, 5 grouped files.
+base/src/runner/INDEX.md | src/runner directory | src/runner | kw: src/runner, directory, runner, index, jobs | src/runner directory: framing and output grouped here; mod, mxc_run and spawn have their own pages.
+base/src/runner/mod.md | mod | src/runner/mod.rs | kw: mod, src, runner, jobs, output | src/runner/mod.rs (rust, 267 LOC): defines no exported symbols.
+base/src/runner/mxc_run.md | run_mxc | src/runner/mxc_run.rs | kw: run_mxc, mxc_run, src, runner, mxc | src/runner/mxc_run.rs (rust, 199 LOC): defines run_mxc.
+base/src/runner/spawn.md | run_job | src/runner/spawn.rs | kw: run_job, spawn, src, runner, sandbox | src/runner/spawn.rs (rust, 307 LOC): defines run_job.
+base/src/sandbox/INDEX.md | src/sandbox directory | src/sandbox | kw: src/sandbox, directory, sandbox, index, NativeSandbox | src/sandbox directory: 0 pages, 4 grouped files.
+base/src/shell/INDEX.md | src/shell directory | src/shell | kw: src/shell, directory, shell, index, ResolvedShell | src/shell directory: 0 pages, 3 grouped files.
+base/src/update/INDEX.md | src/update directory | src/update | kw: src/update, directory, update, index, self-update | src/update directory: download and install grouped here; update_from has its own page.
+base/src/update/mod.md | update | src/update/mod.rs | kw: update, update_from, mod, src, rollback | src/update/mod.rs (rust, 237 LOC): defines update, update_from.
+base/tests/INDEX.md | tests directory | tests | kw: tests, directory, index, bridge_e2e, integration | tests directory: bridge_e2e grouped here; fixtures have their own page.
+base/tests/fixtures/INDEX.md | tests/fixtures directory | tests/fixtures | kw: tests/fixtures, directory, fixtures, index, hosted-http | tests/fixtures directory: 0 pages, 2 grouped files.
+crosscut/build-test-deploy.md | Build, test, and deploy | Cargo.toml, Cargo.lock, .github/workflows/release.yml, scripts/release-notes.sh, CHANGELOG.md | kw: cargo, Cargo.toml, cargo test, cargo clippy, cargo fmt, release.yml, verify, SHA256SUMS, release-notes, openbutler-executor | How openbutler-executor is built, tested, gated, and released, from Cargo.toml and the release workflow.
+crosscut/config-env.md | Configuration and environment | src/hosted/process.rs, src/platform/paths.rs, src/runner/mod.rs, src/runner/mxc_run.rs, src/runner/spawn.rs, src/sandbox/bwrap.rs, src/sandbox/mxc.rs, src/shell/resolve.rs, src/update/mod.rs, tests/fixtures/hosted-http.mjs | kw: OPENBUTLER_DATA_DIR, data_dir, OB_EXECUTOR_TLS_ROOTS, tls_config, OPENBUTLER_EXECUTOR_UPDATE_BASE, OPENBUTLER_EXECUTOR_UPDATE_VERSION, resolve_shell, PATHEXT, SystemRoot, environment, home_dir, default_data_dir, is_standard_layout, pathext_extensions | Environment variables read by openbutler-executor, with defaults and meaning.
+crosscut/data-models.md | Data models | src/hosted/definitions.rs, src/hosted/mod.rs, src/hosted/process.rs, src/shell/capability.rs, src/shell/resolve.rs, src/connection/session.rs, src/connection/transport.rs, src/runner/output.rs, src/sandbox/mod.rs, src/lifecycle/probe.rs, src/lifecycle/state.rs, src/platform/autostart/mod.rs | kw: HostedDefinition, HostedKind, Capability, ResolvedShell, JobRegistry, NativeSandbox, HostedSessions, ChildOutput, data_dir, executor-jobs.json, no database, Door, LifecycleStatus, HostedWriteError | Core data shapes, the full type inventory, and where state persists: no database, in-memory registries plus JSON state files.
+crosscut/events-jobs.md | Events and jobs | src/connection/mod.rs, src/connection/session.rs, src/hosted/mod.rs, src/hosted/verbs.rs, src/lifecycle/serve.rs, src/lifecycle/state.rs, src/runner/mod.rs | kw: JobRegistry, snapshot_jobs, dial_once, retry_sleep, jobs_running, write_jobs_state, hosted verbs, no cron, no queue, HostedSessions, DialFailure | No queue, cron, or scheduler: daemon frames over one connection drive runner jobs and hosted sessions; JobRegistry tracks running jobs.
+crosscut/external-services.md | External services | src/update/download.rs, src/update/mod.rs, src/connection/connect.rs, src/connection/session.rs, src/hosted/definitions.rs, src/hosted/process.rs, src/sandbox/bwrap.rs, src/sandbox/seatbelt.rs, src/sandbox/mxc.rs, src/runner/spawn.rs | kw: RELEASES_API, RELEASES_DOWNLOAD, latest_tag, fetch_verified, dial_door, connect_async, backend.json, bwrap, sandbox-exec, mxc-sdk, reqwest, platform_asset, update_from, tls_config | Outbound integrations: GitHub Releases update fetch, daemon door, hosted endpoints, OS sandbox and shell subprocesses.
+glossary.md | Glossary | . | kw: glossary, door, job, hosted definition, capability, NativeSandbox, dialect, data_dir, backend target, autostart | Domain terms as used in openbutler-executor code and handbook pages, each with its defining file or symbol.
+overview.md | Overview | . | kw: overview, executor, daemon, door, sandbox, hosted, jobs, serve, architecture | openbutler-executor: the tool-independent runner bridge that executes daemon commands under the OS-native sandbox and relays hosted servers.
