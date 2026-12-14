@@ -25,6 +25,7 @@ use crate::shell::capability;
 /// blocking channel for the MXC stdin writer thread.
 pub(super) enum InputSender {
     Tokio(mpsc::Sender<Vec<u8>>),
+    #[cfg(windows)]
     Std(std::sync::mpsc::SyncSender<Vec<u8>>),
 }
 
@@ -34,6 +35,7 @@ impl InputSender {
             Self::Tokio(sender) => sender
                 .try_send(bytes)
                 .map_err(|_| "the hosted server input queue is full".to_owned()),
+            #[cfg(windows)]
             Self::Std(sender) => sender
                 .try_send(bytes)
                 .map_err(|_| "the hosted server input queue is full".to_owned()),
@@ -127,6 +129,7 @@ fn resolved_pairs(
         .collect()
 }
 
+#[cfg(windows)]
 fn joined(command: &str, args: &[String]) -> String {
     if args.is_empty() {
         command.to_owned()
