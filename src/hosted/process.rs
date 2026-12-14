@@ -21,15 +21,20 @@ use super::host_frame;
 use crate::sandbox::NativeSandbox;
 use crate::shell::capability;
 
-/// Where input bytes go: the session task's bounded channel.
+/// Where input bytes go: an async channel for plain spawns, a
+/// blocking channel for the MXC stdin writer thread.
 pub(super) enum InputSender {
     Tokio(mpsc::Sender<Vec<u8>>),
+    Std(std::sync::mpsc::SyncSender<Vec<u8>>),
 }
 
 impl InputSender {
     pub(super) fn send(&self, bytes: Vec<u8>) -> Result<(), String> {
         match self {
             Self::Tokio(sender) => sender
+                .try_send(bytes)
+                .map_err(|_| "the hosted server input queue is full".to_owned()),
+            Self::Std(sender) => sender
                 .try_send(bytes)
                 .map_err(|_| "the hosted server input queue is full".to_owned()),
         }
@@ -62,17 +67,6 @@ pub(super) fn spawn_hosted(
 ) -> Result<Spawned, String> {
     let scratch = scratch_root();
     let _ = std::fs::create_dir_all(&scratch);
-    // Windows hosted processes spawn plain, never through MXC:
-    // measured on this platform, MXC kills workload binaries at
-    // DLL initialization (0xC0000142 — node and .NET hosts alike)
-    // before their first instruction, while shell job runs under
-    // the same boundary work. A hosted server that cannot start
-    // is worse than an honest `none`: the boundary word reports
-    // the plain spawn, and the daemon's gate still requires
-    // approval for every MCP call.
-    #[cfg(windows)]
-    let boundary = NativeSandbox::ApprovalGated;
-    #[cfg(not(windows))]
     let boundary = capability().boundary;
     #[cfg(windows)]
     {
@@ -81,6 +75,17 @@ pub(super) fn spawn_hosted(
                 "the hosted command contains a double quote, which the Windows shell shape \
                  cannot carry without altering it; the spawn was refused rather than changed"
                     .to_owned(),
+            );
+        }
+        if boundary == NativeSandbox::Mxc {
+            return spawn_hosted_mxc(
+                definition,
+                workspace_root,
+                cwd,
+                &scratch,
+                session_id,
+                out_tx,
+                version,
             );
         }
     }
@@ -327,6 +332,209 @@ fn spawn_plain(
     Ok(Spawned {
         boundary: boundary.wire_word(),
         input: InputSender::Tokio(input_tx),
+        stop,
+    })
+}
+
+#[cfg(windows)]
+fn plain_path_text(path: &Path) -> String {
+    let mut text = path.display().to_string();
+    for prefix in [r"\\?\", r"\\.\"] {
+        if let Some(rest) = text.strip_prefix(prefix) {
+            text = rest.to_owned();
+            break;
+        }
+    }
+    text
+}
+
+/// The directory holding the resolved program, granted read-only
+/// inside MXC so the workload binary itself can load.
+#[cfg(windows)]
+fn program_dir(program: &str) -> Option<String> {
+    let candidate = |dir: &Path| -> Option<PathBuf> {
+        for suffix in ["", ".exe", ".cmd", ".bat"] {
+            let path = dir.join(format!("{program}{suffix}"));
+            if path.is_file() {
+                return Some(path);
+            }
+        }
+        None
+    };
+    let found = if program.contains('\\') || program.contains('/') {
+        let path = Path::new(program);
+        path.is_file().then(|| path.to_path_buf())
+    } else {
+        std::env::var_os("PATH")
+            .and_then(|paths| std::env::split_paths(&paths).find_map(|dir| candidate(&dir)))
+    };
+    found
+        .and_then(|path| path.parent().map(Path::to_path_buf))
+        .map(|dir| plain_path_text(&dir))
+}
+
+#[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
+fn spawn_hosted_mxc(
+    definition: &HostedDefinition,
+    workspace_root: &Path,
+    cwd: &Path,
+    scratch: &Path,
+    session_id: &str,
+    out_tx: &mpsc::Sender<Vec<u8>>,
+    version: u32,
+) -> Result<Spawned, String> {
+    use mxc_sdk::v1::policy::{FilesystemPolicy, UiPolicy};
+    use mxc_sdk::v1::{ContainerRequest, SpawnOptions, spawn};
+    use std::io::{Read as _, Write as _};
+
+    let shell = capability().shell.clone();
+    // The cmd dialect takes the official MXC sample form: quoted
+    // interpreter, /d /c, then the command tail unquoted.
+    let cmdline = format!("\"{}\" /d /c {}", shell.executable, joined(definition));
+    let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_owned());
+    let mut readonly_paths = vec![system_root.clone()];
+    if let Some(dir) = program_dir(&definition.command) {
+        readonly_paths.push(dir);
+    }
+    let mut request = ContainerRequest::new(cmdline);
+    request.filesystem = Some(FilesystemPolicy {
+        readwrite_paths: vec![plain_path_text(workspace_root), plain_path_text(scratch)],
+        readonly_paths,
+        denied_paths: Vec::new(),
+        clear_policy_on_exit: None,
+    });
+    // Win32k must be reachable or every USER32-importing workload
+    // (node, .NET hosts) dies at DLL initialization inside the
+    // container (0xC0000142, measured; MXC's own samples set this).
+    // Clipboard stays none and input injection stays off.
+    request.ui = Some(UiPolicy {
+        disable: false,
+        ..Default::default()
+    });
+    request.working_directory = Some(plain_path_text(cwd));
+    let mut environment = vec![
+        ("SystemRoot".to_owned(), system_root),
+        ("LOCALAPPDATA".to_owned(), plain_path_text(scratch)),
+        ("TEMP".to_owned(), plain_path_text(scratch)),
+        ("TMP".to_owned(), plain_path_text(scratch)),
+    ];
+    for key in ["PATH", "PATHEXT", "COMSPEC"] {
+        if let Ok(value) = std::env::var(key) {
+            environment.push((key.to_owned(), value));
+        }
+    }
+    environment.extend(resolved_pairs(definition));
+    request.environment = Some(environment);
+
+    let mut process = spawn(request, SpawnOptions { telemetry: None })
+        .map_err(|error| format!("MXC: {error}"))?;
+    let Some(mut stdin) = process.take_stdin() else {
+        return Err("MXC stdin is unavailable".to_owned());
+    };
+    let Some(mut stdout) = process.take_stdout() else {
+        return Err("MXC stdout is unavailable".to_owned());
+    };
+    if let Some(mut stderr) = process.take_stderr() {
+        // The serve's log is the only place a dying server explains
+        // itself; keep the first chunks, drop the rest.
+        std::thread::spawn(move || {
+            let mut buffer = [0u8; 8192];
+            let mut logged = 0usize;
+            loop {
+                match stderr.read(&mut buffer) {
+                    Ok(0) | Err(_) => break,
+                    Ok(count) => {
+                        if logged < 4096 {
+                            eprintln!(
+                                "openbutler-executor: hosted server stderr: {}",
+                                String::from_utf8_lossy(&buffer[..count])
+                            );
+                            logged += count;
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    let (input_tx, input_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(64);
+    std::thread::spawn(move || {
+        while let Ok(bytes) = input_rx.recv() {
+            if stdin.write_all(&bytes).is_err() || stdin.flush().is_err() {
+                break;
+            }
+        }
+    });
+
+    let reader_tx = out_tx.clone();
+    let reader_sid = session_id.to_owned();
+    std::thread::spawn(move || {
+        let mut buffer = [0u8; 8192];
+        loop {
+            match stdout.read(&mut buffer) {
+                Ok(0) | Err(_) => break,
+                Ok(count) => {
+                    let frame = host_frame(
+                        HOST_DATA,
+                        &HostData {
+                            session_id: reader_sid.clone(),
+                            data_base64: base64::engine::general_purpose::STANDARD
+                                .encode(&buffer[..count]),
+                        },
+                        version,
+                        &reader_sid,
+                    );
+                    if let Some(frame) = frame
+                        && reader_tx.blocking_send(frame).is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let task_stop = Arc::clone(&stop);
+    let task_tx = out_tx.clone();
+    let task_sid = session_id.to_owned();
+    tokio::spawn(async move {
+        let mut exit_code: Option<i32> = None;
+        loop {
+            if task_stop.load(Ordering::SeqCst) {
+                let _ = process.kill();
+                break;
+            }
+            match process.try_wait() {
+                Ok(Some(code)) => {
+                    exit_code = Some(code);
+                    break;
+                }
+                Ok(None) => {}
+                Err(_) => break,
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        if exit_code.is_none() {
+            let _ = process.kill();
+        }
+        let closed = HostClosed {
+            session_id: task_sid.clone(),
+            error: match exit_code {
+                Some(0) => None,
+                Some(code) => Some(format!("hosted server exited with code {code}")),
+                None => Some("hosted server stopped".to_owned()),
+            },
+        };
+        if let Some(frame) = host_frame(HOST_CLOSED, &closed, version, &task_sid) {
+            let _ = task_tx.send(frame).await;
+        }
+    });
+
+    Ok(Spawned {
+        boundary: "mxc",
+        input: InputSender::Std(input_tx),
         stop,
     })
 }

@@ -33,7 +33,7 @@ pub(super) async fn run_mxc(
     stop: &Arc<AtomicBool>,
     version: u32,
 ) -> JobResult {
-    use mxc_sdk::v1::policy::FilesystemPolicy;
+    use mxc_sdk::v1::policy::{FilesystemPolicy, UiPolicy};
     use mxc_sdk::v1::{ContainerRequest, SpawnOptions, spawn};
 
     let shell = capability().shell.clone();
@@ -75,6 +75,14 @@ pub(super) async fn run_mxc(
             break;
         }
     }
+    // Win32k must be reachable or USER32-importing workloads
+    // (node, PowerShell) die at DLL initialization inside the
+    // container (0xC0000142, measured). Clipboard and input
+    // injection stay off by default.
+    request.ui = Some(UiPolicy {
+        disable: false,
+        ..Default::default()
+    });
     request.working_directory = Some(working_directory);
     request.environment = Some(vec![
         ("SystemRoot".to_owned(), system_root),
