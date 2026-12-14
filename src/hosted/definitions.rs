@@ -29,6 +29,18 @@ pub struct HostedDefinition {
     pub cwd: Option<String>,
 }
 
+/// The content hash subscribe reports for one definition: the
+/// daemon reuses a hosted session only while this matches, so a
+/// rewritten definition closes and reopens its session on the
+/// next dial instead of silently serving the old process.
+pub fn config_hash(definition: &HostedDefinition) -> String {
+    use sha2::{Digest, Sha256};
+    let text = serde_json::to_string(&definition_value(definition))
+        .unwrap_or_else(|_| definition.id.clone());
+    let digest = Sha256::digest(text.as_bytes());
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
 /// The definitions file for this machine's data directory.
 pub fn definitions_path(data_dir: &Path) -> std::path::PathBuf {
     data_dir.join("mcp.yaml")

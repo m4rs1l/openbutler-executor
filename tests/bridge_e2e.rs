@@ -318,9 +318,17 @@ async fn a_hosted_server_relays_bytes_end_to_end() {
     .await;
     let subscribe = parse(&read_frame(&mut reader).await.expect("subscribe frame"));
     assert_eq!(
-        subscribe.payload["hostedServers"],
-        json!([{ "id": "echo", "transport": "stdio" }]),
-        "definitions are reported at subscribe"
+        subscribe.payload["hostedServers"].as_array().map(Vec::len),
+        Some(1)
+    );
+    assert_eq!(subscribe.payload["hostedServers"][0]["id"], "echo");
+    assert_eq!(subscribe.payload["hostedServers"][0]["transport"], "stdio");
+    assert!(
+        subscribe.payload["hostedServers"][0]["configHash"]
+            .as_str()
+            .is_some_and(|hash| !hash.is_empty()),
+        "the config hash rides subscribe: {}",
+        subscribe.payload["hostedServers"][0]
     );
     send(
         &mut writer,

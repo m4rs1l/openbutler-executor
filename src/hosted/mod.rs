@@ -66,6 +66,7 @@ impl HostedSessions {
             .map(|definition| HostedServerInfo {
                 id: definition.id.clone(),
                 transport: "stdio".to_owned(),
+                config_hash: definitions::config_hash(definition),
             })
             .collect()
     }
