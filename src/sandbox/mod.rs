@@ -69,7 +69,7 @@ impl NativeSandbox {
 
 #[cfg(target_os = "linux")]
 fn detect_platform() -> NativeSandbox {
-    if tool_on_path("bwrap") {
+    if bwrap::tool_on_path("bwrap") {
         NativeSandbox::Bwrap
     } else {
         NativeSandbox::ApprovalGated

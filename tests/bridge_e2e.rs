@@ -605,6 +605,18 @@ async fn a_hosted_http_server_dials_and_injects_headers() {
         .stderr(std::process::Stdio::null())
         .spawn()
         .expect("fixture http server");
+    // Wait for the fixture to actually listen: the probe port was
+    // released before the fixture bound it, and dialing before it
+    // is up races the executor's connect.
+    let mut fixture_up = false;
+    for _ in 0..50 {
+        if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            fixture_up = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(fixture_up, "the http fixture came up");
     std::fs::write(
         dir.join("mcp.yaml"),
         format!(
@@ -681,9 +693,9 @@ async fn a_hosted_http_server_dials_and_injects_headers() {
         let request = parse(&frame);
         match request.action.as_str() {
             HOST_OPENED => {
-                assert_eq!(request.payload["boundary"], "direct");
                 opened_ok = request.payload["ok"].as_bool() == Some(true);
                 assert!(opened_ok, "opened: {:?}", request.payload);
+                assert_eq!(request.payload["boundary"], "direct");
                 for part in [first, second] {
                     let input = HostInput {
                         session_id: "s1".to_owned(),

@@ -5,7 +5,7 @@
 use std::path::Path;
 
 #[cfg(target_os = "linux")]
-fn tool_on_path(name: &str) -> bool {
+pub(super) fn tool_on_path(name: &str) -> bool {
     std::env::var_os("PATH")
         .map(|paths| std::env::split_paths(&paths).any(|dir| dir.join(name).is_file()))
         .unwrap_or(false)
