@@ -115,7 +115,9 @@ fn valid_header_name(name: &str) -> bool {
 /// Returns None for anything that is not a plain http:// address
 /// with a non-empty authority.
 fn http_authority(url: &str) -> Option<String> {
-    let rest = url.strip_prefix("http://")?;
+    let rest = url
+        .strip_prefix("http://")
+        .or_else(|| url.strip_prefix("https://"))?;
     let authority = rest.split('/').next().unwrap_or("");
     let authority = authority.rsplit('@').next().unwrap_or("");
     if authority.is_empty() {
@@ -236,13 +238,10 @@ fn parse_definition(id: &str, raw: &Value) -> Option<HostedDefinition> {
         Some("http") => {
             closed(&["transport", "url", "headers"])?;
             let url = record.get("url").and_then(Value::as_str).unwrap_or("");
-            if url.starts_with("https://") {
-                return refuse(
-                    "https servers do not host locally (only plain http:// addresses on this machine)",
-                );
-            }
             if http_authority(url).is_none() {
-                return refuse("url must be an http:// address with a host on this machine");
+                return refuse(
+                    "url must be an http:// or https:// address with a host on this machine",
+                );
             }
             let mut headers = BTreeMap::new();
             match record.get("headers") {
@@ -561,7 +560,7 @@ mod tests {
     #[test]
     fn http_entries_and_invalid_entries_are_skipped_loudly() {
         let dir = dir_with(
-            "remote:\n  transport: http\n  url: https://h/mcp\ngood:\n  transport: stdio\n  command: node\nbad ref:\n  transport: stdio\n  command: node\n  env:\n    TOKEN: \"not a name!\"\n",
+            "remote:\n  transport: http\n  url: ftp://h/mcp\ngood:\n  transport: stdio\n  command: node\nbad ref:\n  transport: stdio\n  command: node\n  env:\n    TOKEN: \"not a name!\"\n",
         );
         let definitions = load_definitions(&dir);
         assert_eq!(
@@ -570,18 +569,23 @@ mod tests {
                 .map(|d| d.id.as_str())
                 .collect::<Vec<_>>(),
             ["good"],
-            "only the valid stdio entry hosts"
+            "only the valid stdio entry hosts; a non-http scheme refuses"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn an_http_definition_loads_with_header_refs_and_https_refuses() {
+    fn an_http_definition_loads_with_header_refs_and_https_loads_too() {
         let dir = dir_with(
-            "lan:\n  transport: http\n  url: http://192.168.1.50:3000/mcp\n  headers:\n    Authorization: LAN_TOKEN\nsecure:\n  transport: http\n  url: https://h/mcp\n",
+            "lan:\n  transport: http\n  url: http://192.168.1.50:3000/mcp\n  headers:\n    Authorization: LAN_TOKEN\nsecure:\n  transport: http\n  url: https://h/mcp\nbad:\n  transport: http\n  url: ftp://h/mcp\n",
         );
         let definitions = load_definitions(&dir);
-        assert_eq!(definitions.len(), 1, "https never hosts locally");
+        assert_eq!(
+            definitions.len(),
+            2,
+            "http and https host locally; other schemes refuse"
+        );
+        assert_eq!(definitions[1].id, "secure");
         let HostedKind::Http { url, headers } = &definitions[0].kind else {
             panic!("http kind");
         };

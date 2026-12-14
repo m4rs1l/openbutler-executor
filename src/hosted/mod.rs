@@ -76,7 +76,7 @@ impl HostedSessions {
     /// confines the working directory to the workspace root, and
     /// spawns under the sandbox wrap. Answers the boundary word
     /// the spawn actually ran under.
-    pub fn open(
+    pub async fn open(
         &self,
         open: &HostOpen,
         out_tx: &mpsc::Sender<Vec<u8>>,
@@ -107,7 +107,8 @@ impl HostedSessions {
                 &open.session_id,
                 out_tx,
                 version,
-            )?;
+            )
+            .await?;
             let boundary = spawned.boundary.to_owned();
             self.inner
                 .lock()
@@ -152,7 +153,8 @@ impl HostedSessions {
         }
         // One live process per session id: a reopen ends the last.
         self.close(&open.session_id);
-        let spawned = spawn_hosted(&definition, &root, &cwd, &open.session_id, out_tx, version)?;
+        let spawned =
+            spawn_hosted(&definition, &root, &cwd, &open.session_id, out_tx, version).await?;
         let boundary = spawned.boundary.to_owned();
         self.inner
             .lock()

@@ -739,3 +739,236 @@ async fn a_hosted_http_server_dials_and_injects_headers() {
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&workspace);
 }
+
+/// The dialed HTTPS endpoint end to end: the executor terminates
+/// TLS toward the server (web roots plus the private CA named by
+/// `OB_EXECUTOR_TLS_ROOTS`), injects the locally resolved header
+/// into the plaintext head, and relays the response back.
+#[tokio::test]
+#[allow(deprecated)]
+async fn a_hosted_https_server_dials_tls_and_injects_headers() {
+    use base64::Engine as _;
+    use openbutler_protocol::job::{
+        HOST_CLOSE, HOST_CLOSED, HOST_DATA, HOST_INPUT, HOST_OPEN, HOST_OPENED, HostClose,
+        HostInput, HostOpen,
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let certified = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_owned()])
+        .expect("self-signed fixture cert");
+    let certs: Vec<rustls::pki_types::CertificateDer<'_>> =
+        rustls_pemfile::certs(&mut certified.cert.pem().as_bytes())
+            .collect::<Result<Vec<_>, _>>()
+            .expect("cert parses");
+    let key = rustls_pemfile::private_key(&mut certified.signing_key.serialize_pem().as_bytes())
+        .expect("key parses")
+        .expect("key present");
+    let server_config = std::sync::Arc::new(
+        rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .expect("server config"),
+    );
+    let acceptor = tokio_rustls::TlsAcceptor::from(server_config);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind tls fixture");
+    let port = listener.local_addr().expect("addr").port();
+    let seen_auth: std::sync::Arc<std::sync::Mutex<Option<String>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(None));
+    let seen_server = seen_auth.clone();
+    let server_task = tokio::spawn(async move {
+        let Ok((stream, _)) = listener.accept().await else {
+            return;
+        };
+        let Ok(mut tls) = acceptor.accept(stream).await else {
+            return;
+        };
+        let mut raw: Vec<u8> = Vec::new();
+        let mut buffer = [0u8; 4096];
+        loop {
+            match tls.read(&mut buffer).await {
+                Ok(0) | Err(_) => break,
+                Ok(count) => {
+                    raw.extend_from_slice(&buffer[..count]);
+                    let text = String::from_utf8_lossy(&raw);
+                    if text.contains("\r\n\r\n") {
+                        let auth = text
+                            .lines()
+                            .find(|line| line.to_ascii_lowercase().starts_with("authorization:"))
+                            .map(|line| {
+                                line.split_once(':')
+                                    .map_or("", |(_, value)| value)
+                                    .trim()
+                                    .to_owned()
+                            });
+                        *seen_server
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) = auth;
+                        let body = format!(
+                            "{{\"auth\":{:?}}}",
+                            seen_server
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .clone()
+                                .unwrap_or_default()
+                        );
+                        let response = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = tls.write_all(response.as_bytes()).await;
+                        let _ = tls.flush().await;
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    let dir = temp_data_dir("hosted-https");
+    write_credential(&dir);
+    let workspace = temp_data_dir("hosted-https-ws");
+    let ca_path = workspace.join("ca.pem");
+    std::fs::write(&ca_path, certified.cert.pem()).expect("ca file");
+    std::fs::write(
+        dir.join("mcp.yaml"),
+        format!(
+            "lan:\n  transport: http\n  url: https://127.0.0.1:{port}/mcp\n  headers:\n    Authorization: OB_LAN_TOKEN\n"
+        ),
+    )
+    .expect("definitions");
+
+    let endpoint = openbutler_protocol::endpoint::endpoint_for(&dir);
+    let server = bind_pipe(&endpoint.socket_name());
+    let mut serve = spawn_serve_env(
+        &dir,
+        &[
+            ("OB_LAN_TOKEN", "s3cr3t-value"),
+            ("OB_EXECUTOR_TLS_ROOTS", ca_path.to_str().expect("ca path")),
+        ],
+    );
+    let (mut reader, mut writer) = accept(server).await;
+
+    let hello = parse(&read_frame(&mut reader).await.expect("hello frame"));
+    send(
+        &mut writer,
+        &response(
+            &hello.id,
+            true,
+            json!({ "chosenVersion": EXECUTOR_PROTOCOL_VERSION }),
+        ),
+    )
+    .await;
+    let auth = parse(&read_frame(&mut reader).await.expect("auth frame"));
+    send(
+        &mut writer,
+        &response(&auth.id, true, json!({ "authenticated": true })),
+    )
+    .await;
+    let subscribe = parse(&read_frame(&mut reader).await.expect("subscribe frame"));
+    assert_eq!(subscribe.payload["hostedServers"][0]["transport"], "http");
+    assert_eq!(
+        subscribe.payload["hostedServers"][0]["url"],
+        format!("https://127.0.0.1:{port}/mcp")
+    );
+    send(
+        &mut writer,
+        &response(&subscribe.id, true, json!({ "subscribed": true })),
+    )
+    .await;
+
+    let send_frame = |action: &str, payload: serde_json::Value| {
+        let mut frame = DaemonRequest::new("s1", action);
+        frame.version = EXECUTOR_PROTOCOL_VERSION;
+        frame.payload = payload.as_object().expect("payload object").clone();
+        let mut bytes = serde_json::to_vec(&frame).expect("frame encodes");
+        bytes.push(b'\n');
+        bytes
+    };
+    send(
+        &mut writer,
+        &send_frame(
+            HOST_OPEN,
+            serde_json::to_value(HostOpen {
+                session_id: "s1".to_owned(),
+                server_id: "lan".to_owned(),
+                workspace_root: workspace.display().to_string(),
+            })
+            .expect("open value"),
+        ),
+    )
+    .await;
+
+    let request_head = "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\n\r\n{}";
+    let (first, second) = request_head.split_at(request_head.len() / 2);
+    let mut echoed = String::new();
+    loop {
+        let frame = tokio::time::timeout(Duration::from_secs(15), read_frame(&mut reader))
+            .await
+            .expect("frame before deadline")
+            .expect("frame present");
+        let request = parse(&frame);
+        match request.action.as_str() {
+            HOST_OPENED => {
+                assert_eq!(request.payload["boundary"], "direct");
+                assert_eq!(request.payload["ok"], true, "{:?}", request.payload);
+                for part in [first, second] {
+                    let input = HostInput {
+                        session_id: "s1".to_owned(),
+                        data_base64: base64::engine::general_purpose::STANDARD.encode(part),
+                    };
+                    send(
+                        &mut writer,
+                        &send_frame(
+                            HOST_INPUT,
+                            serde_json::to_value(&input).expect("input value"),
+                        ),
+                    )
+                    .await;
+                }
+            }
+            HOST_DATA => {
+                let decoded = base64::engine::general_purpose::STANDARD
+                    .decode(request.payload["dataBase64"].as_str().expect("dataBase64"))
+                    .expect("bytes");
+                echoed.push_str(&String::from_utf8_lossy(&decoded));
+                if echoed.contains("s3cr3t-value") {
+                    send(
+                        &mut writer,
+                        &send_frame(
+                            HOST_CLOSE,
+                            serde_json::to_value(HostClose {
+                                session_id: "s1".to_owned(),
+                            })
+                            .expect("close value"),
+                        ),
+                    )
+                    .await;
+                }
+            }
+            HOST_CLOSED => break,
+            other => panic!("unexpected frame {other}"),
+        }
+    }
+    assert!(
+        echoed.contains("s3cr3t-value"),
+        "the tls response rode the relay back: {echoed}"
+    );
+    assert_eq!(
+        seen_auth
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_deref(),
+        Some("s3cr3t-value"),
+        "the injected header reached the tls server"
+    );
+    let _ = server_task.await;
+    let _ = serve.kill();
+    let _ = serve.wait();
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&workspace);
+}

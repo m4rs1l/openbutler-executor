@@ -273,18 +273,39 @@ mod tests {
     }
 
     #[test]
-    fn an_https_url_refuses_and_an_http_add_round_trips() {
+    fn a_bad_scheme_refuses_and_https_add_round_trips() {
         let dir = dir();
         let code = add(
             &[
                 "web".to_owned(),
                 "--url".to_owned(),
-                "https://h/mcp".to_owned(),
+                "ftp://h/mcp".to_owned(),
             ],
             &dir,
         );
         assert_eq!(code, 1);
         assert!(load_definitions(&dir).is_empty(), "nothing was written");
+
+        let code = add(
+            &[
+                "secure".to_owned(),
+                "--url".to_owned(),
+                "https://h/mcp".to_owned(),
+            ],
+            &dir,
+        );
+        assert_eq!(code, 0, "https definitions write locally");
+        let loaded = load_definitions(&dir);
+        assert_eq!(
+            loaded,
+            vec![HostedDefinition {
+                id: "secure".to_owned(),
+                kind: HostedKind::Http {
+                    url: "https://h/mcp".to_owned(),
+                    headers: BTreeMap::new(),
+                },
+            }]
+        );
 
         let code = add(
             &[
@@ -300,13 +321,25 @@ mod tests {
         let loaded = load_definitions(&dir);
         assert_eq!(
             loaded,
-            vec![HostedDefinition {
-                id: "lan".to_owned(),
-                kind: HostedKind::Http {
-                    url: "http://192.168.1.50:3000/mcp".to_owned(),
-                    headers: BTreeMap::from([("Authorization".to_owned(), "LAN_TOKEN".to_owned())]),
+            vec![
+                HostedDefinition {
+                    id: "secure".to_owned(),
+                    kind: HostedKind::Http {
+                        url: "https://h/mcp".to_owned(),
+                        headers: BTreeMap::new(),
+                    },
                 },
-            }]
+                HostedDefinition {
+                    id: "lan".to_owned(),
+                    kind: HostedKind::Http {
+                        url: "http://192.168.1.50:3000/mcp".to_owned(),
+                        headers: BTreeMap::from([(
+                            "Authorization".to_owned(),
+                            "LAN_TOKEN".to_owned()
+                        )]),
+                    },
+                },
+            ]
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

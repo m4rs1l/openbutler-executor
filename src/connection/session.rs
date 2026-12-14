@@ -251,10 +251,11 @@ pub(super) async fn dial_once(
                 let hosted = Arc::clone(hosted);
                 let out_tx = out_tx.clone();
                 tokio::spawn(async move {
-                    let (ok, error, boundary) = match hosted.open(&open, &out_tx, chosen_version) {
-                        Ok(boundary) => (true, None, Some(boundary)),
-                        Err(error) => (false, Some(error), None),
-                    };
+                    let (ok, error, boundary) =
+                        match hosted.open(&open, &out_tx, chosen_version).await {
+                            Ok(boundary) => (true, None, Some(boundary)),
+                            Err(error) => (false, Some(error), None),
+                        };
                     let opened = HostOpened {
                         session_id: open.session_id.clone(),
                         ok,

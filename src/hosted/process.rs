@@ -57,7 +57,7 @@ fn scratch_root() -> PathBuf {
 
 /// Spawns one hosted server for one relay session.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn spawn_hosted(
+pub(super) async fn spawn_hosted(
     definition: &HostedDefinition,
     workspace_root: &Path,
     cwd: &Path,
@@ -66,7 +66,7 @@ pub(super) fn spawn_hosted(
     version: u32,
 ) -> Result<Spawned, String> {
     if let HostedKind::Http { url, headers } = &definition.kind {
-        return spawn_tcp(url, headers, &definition.id, session_id, out_tx, version);
+        return spawn_tcp(url, headers, &definition.id, session_id, out_tx, version).await;
     }
     let scratch = scratch_root();
     let _ = std::fs::create_dir_all(&scratch);
@@ -601,8 +601,12 @@ async fn stopped(stop: Arc<AtomicBool>) {
 /// The dial target of an http definition's URL: the host and port
 /// this machine connects to. The path is the sidecar's business —
 /// the executor never parses the request beyond its head.
-fn dial_target(url: &str) -> Option<(String, u16)> {
-    let rest = url.strip_prefix("http://")?;
+fn dial_target(url: &str) -> Option<(String, u16, bool)> {
+    let (rest, tls, default_port) = if let Some(rest) = url.strip_prefix("https://") {
+        (rest, true, 443)
+    } else {
+        (url.strip_prefix("http://")?, false, 80)
+    };
     let authority = rest.split('/').next()?;
     let authority = authority.rsplit('@').next()?;
     if let Some(after) = authority.strip_prefix('[') {
@@ -613,17 +617,103 @@ fn dial_target(url: &str) -> Option<(String, u16)> {
         }
         let port = match after[close + 1..].strip_prefix(':') {
             Some(port) => port.parse().ok()?,
-            None if after[close + 1..].is_empty() => 80,
+            None if after[close + 1..].is_empty() => default_port,
             None => return None,
         };
-        return Some((host.to_owned(), port));
+        return Some((host.to_owned(), port, tls));
     }
     match authority.rsplit_once(':') {
-        Some((host, port)) if !host.is_empty() => Some((host.to_owned(), port.parse().ok()?)),
+        Some((host, port)) if !host.is_empty() => Some((host.to_owned(), port.parse().ok()?, tls)),
         Some(_) => None,
-        None if !authority.is_empty() => Some((authority.to_owned(), 80)),
+        None if !authority.is_empty() => Some((authority.to_owned(), default_port, tls)),
         None => None,
     }
+}
+
+/// One dialed connection: plain TCP, or TLS over TCP when the
+/// definition's URL is https. The executor relays bytes either
+/// way; only the transport encryption differs.
+enum ConnStream {
+    Plain(tokio::net::TcpStream),
+    Tls(Box<tokio_rustls::client::TlsStream<tokio::net::TcpStream>>),
+}
+
+impl tokio::io::AsyncRead for ConnStream {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buffer: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            ConnStream::Plain(stream) => std::pin::Pin::new(stream).poll_read(cx, buffer),
+            ConnStream::Tls(stream) => std::pin::Pin::new(stream).poll_read(cx, buffer),
+        }
+    }
+}
+
+impl tokio::io::AsyncWrite for ConnStream {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            ConnStream::Plain(stream) => std::pin::Pin::new(stream).poll_write(cx, buf),
+            ConnStream::Tls(stream) => std::pin::Pin::new(stream).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            ConnStream::Plain(stream) => std::pin::Pin::new(stream).poll_flush(cx),
+            ConnStream::Tls(stream) => std::pin::Pin::new(stream).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            ConnStream::Plain(stream) => std::pin::Pin::new(stream).poll_shutdown(cx),
+            ConnStream::Tls(stream) => std::pin::Pin::new(stream).poll_shutdown(cx),
+        }
+    }
+}
+
+/// The TLS client configuration for one dialed https endpoint:
+/// the public web roots, plus any private CA bundle named by
+/// `OB_EXECUTOR_TLS_ROOTS` (a LAN server with an internal CA is a
+/// first-class setup here, not a test-only path).
+#[expect(
+    deprecated,
+    reason = "rustls 0.23 ring provider: installed once here; the builder_with_provider form still needs a hand-built provider struct"
+)]
+fn tls_config(server_id: &str) -> Result<Arc<rustls::ClientConfig>, String> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let mut roots = rustls::RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    if let Ok(path) = std::env::var("OB_EXECUTOR_TLS_ROOTS") {
+        let pem = std::fs::read(&path)
+            .map_err(|error| format!("reading extra TLS roots {path} failed: {error}"))?;
+        let certs: Vec<_> = rustls_pemfile::certs(&mut &pem[..])
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| format!("parsing extra TLS roots {path} failed: {error}"))?;
+        let before = roots.len();
+        roots.add_parsable_certificates(certs);
+        eprintln!(
+            "openbutler-executor: hosted server {server_id} TLS trusts {} extra root(s) from {path}",
+            roots.len() - before
+        );
+    }
+    Ok(Arc::new(
+        rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+    ))
 }
 
 /// Inserts the locally resolved header lines at the end of the
@@ -645,7 +735,7 @@ fn inject_headers(head: &[u8], lines: &[u8]) -> Option<Vec<u8>> {
 /// on the first request head, values resolved here so they never
 /// leave this machine — a reader task forwards response bytes as
 /// data frames, and the stop flag ends both.
-fn spawn_tcp(
+async fn spawn_tcp(
     url: &str,
     headers: &std::collections::BTreeMap<String, String>,
     server_id: &str,
@@ -653,39 +743,32 @@ fn spawn_tcp(
     out_tx: &mpsc::Sender<Vec<u8>>,
     version: u32,
 ) -> Result<Spawned, String> {
-    use std::net::ToSocketAddrs;
-
-    let (host, port) = dial_target(url)
+    let (host, port, tls) = dial_target(url)
         .ok_or_else(|| format!("hosted server {server_id} has no dialable http address"))?;
-    let mut stream: Option<std::net::TcpStream> = None;
-    let mut last_error: Option<std::io::Error> = None;
-    for address in (host.as_str(), port)
-        .to_socket_addrs()
-        .map_err(|error| format!("resolving {host}:{port} failed: {error}"))?
-    {
-        match std::net::TcpStream::connect_timeout(&address, Duration::from_secs(10)) {
-            Ok(connected) => {
-                stream = Some(connected);
-                break;
-            }
-            Err(error) => last_error = Some(error),
-        }
-    }
-    let stream = stream.ok_or_else(|| {
-        format!(
-            "connecting to {host}:{port} failed: {}",
-            last_error
-                .map(|error| error.to_string())
-                .unwrap_or_else(|| "no address resolved".to_owned())
+    let plain = tokio::time::timeout(
+        Duration::from_secs(10),
+        tokio::net::TcpStream::connect((host.as_str(), port)),
+    )
+    .await
+    .map_err(|_| format!("connecting to {host}:{port} timed out"))?
+    .map_err(|error| format!("connecting to {host}:{port} failed: {error}"))?;
+    let _ = plain.set_nodelay(true);
+    let conn = if tls {
+        let config = tls_config(server_id)?;
+        let domain = rustls::pki_types::ServerName::try_from(host.clone())
+            .map_err(|error| format!("invalid TLS server name {host}: {error}"))?;
+        let tls_stream = tokio::time::timeout(
+            Duration::from_secs(10),
+            tokio_rustls::TlsConnector::from(config).connect(domain, plain),
         )
-    })?;
-    let shutdown_stream = stream
-        .try_clone()
-        .map_err(|error| format!("preparing the connection failed: {error}"))?;
-    let _ = stream.set_nodelay(true);
-    let tokio_stream = tokio::net::TcpStream::from_std(stream)
-        .map_err(|error| format!("adopting the connection failed: {error}"))?;
-    let (mut read_half, mut write_half) = tokio::io::split(tokio_stream);
+        .await
+        .map_err(|_| format!("TLS handshake with {host}:{port} timed out"))?
+        .map_err(|error| format!("TLS handshake with {host}:{port} failed: {error}"))?;
+        ConnStream::Tls(Box::new(tls_stream))
+    } else {
+        ConnStream::Plain(plain)
+    };
+    let (mut read_half, mut write_half) = tokio::io::split(conn);
 
     let header_lines: Vec<u8> = headers
         .iter()
@@ -702,30 +785,34 @@ fn spawn_tcp(
         .into_bytes();
 
     let (eof_tx, mut eof_rx) = tokio::sync::oneshot::channel::<()>();
+    let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel::<()>();
     let reader_tx = out_tx.clone();
     let reader_sid = session_id.to_owned();
     tokio::spawn(async move {
         let mut buffer = [0u8; 8192];
         loop {
-            match read_half.read(&mut buffer).await {
-                Ok(0) | Err(_) => break,
-                Ok(count) => {
-                    let frame = host_frame(
-                        HOST_DATA,
-                        &HostData {
-                            session_id: reader_sid.clone(),
-                            data_base64: base64::engine::general_purpose::STANDARD
-                                .encode(&buffer[..count]),
-                        },
-                        version,
-                        &reader_sid,
-                    );
-                    if let Some(frame) = frame
-                        && reader_tx.send(frame).await.is_err()
-                    {
-                        break;
+            tokio::select! {
+                read = read_half.read(&mut buffer) => match read {
+                    Ok(0) | Err(_) => break,
+                    Ok(count) => {
+                        let frame = host_frame(
+                            HOST_DATA,
+                            &HostData {
+                                session_id: reader_sid.clone(),
+                                data_base64: base64::engine::general_purpose::STANDARD
+                                    .encode(&buffer[..count]),
+                            },
+                            version,
+                            &reader_sid,
+                        );
+                        if let Some(frame) = frame
+                            && reader_tx.send(frame).await.is_err()
+                        {
+                            break;
+                        }
                     }
-                }
+                },
+                _ = &mut cancel_rx => break,
             }
         }
         let _ = eof_tx.send(());
@@ -742,6 +829,7 @@ fn spawn_tcp(
         let mut input_open = true;
         let mut ended_by_eof = false;
         let mut stopped = false;
+        let mut cancel_tx = Some(cancel_tx);
         'outer: loop {
             if task_stop.load(Ordering::SeqCst) {
                 stopped = true;
@@ -783,7 +871,9 @@ fn spawn_tcp(
                 }
             }
         }
-        let _ = shutdown_stream.shutdown(std::net::Shutdown::Both);
+        if let Some(cancel) = cancel_tx.take() {
+            let _ = cancel.send(());
+        }
         let _ = write_half.flush().await;
         let closed = HostClosed {
             session_id: task_sid.clone(),
