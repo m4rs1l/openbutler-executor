@@ -18,7 +18,7 @@ use openbutler_protocol::job::{HostOpen, HostedServerInfo};
 use serde::Serialize;
 use tokio::sync::mpsc;
 
-use definitions::{HostedDefinition, load_definitions};
+use definitions::{HostedDefinition, HostedKind, load_definitions};
 use process::{InputSender, spawn_hosted};
 
 /// One live hosted session: how to feed it and how to stop it.
@@ -65,8 +65,9 @@ impl HostedSessions {
             .iter()
             .map(|definition| HostedServerInfo {
                 id: definition.id.clone(),
-                transport: "stdio".to_owned(),
+                transport: definition.transport().to_owned(),
                 config_hash: definitions::config_hash(definition),
+                url: definition.url().map(str::to_owned),
             })
             .collect()
     }
@@ -94,13 +95,42 @@ impl HostedSessions {
                 open.server_id
             ));
         };
+        // HTTP definitions dial an address; the workspace root
+        // scopes the session (the daemon's reuse key) but nothing
+        // is spawned into it, so it is not resolved here.
+        if matches!(definition.kind, HostedKind::Http { .. }) {
+            self.close(&open.session_id);
+            let spawned = spawn_hosted(
+                &definition,
+                Path::new(&open.workspace_root),
+                Path::new(&open.workspace_root),
+                &open.session_id,
+                out_tx,
+                version,
+            )?;
+            let boundary = spawned.boundary.to_owned();
+            self.inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(
+                    open.session_id.clone(),
+                    SessionEntry {
+                        input: spawned.input,
+                        stop: spawned.stop,
+                    },
+                );
+            return Ok(boundary);
+        }
         let root = match std::fs::canonicalize(&open.workspace_root) {
             Ok(root) if root.is_dir() => root,
             _ => {
                 return Err("The workspace root does not exist on this machine.".to_owned());
             }
         };
-        let cwd_path = match &definition.cwd {
+        let HostedKind::Stdio { cwd: def_cwd, .. } = &definition.kind else {
+            unreachable!("http definitions returned above");
+        };
+        let cwd_path = match def_cwd {
             Some(cwd) if !cwd.is_empty() => {
                 let path = Path::new(cwd);
                 if path.is_absolute() {

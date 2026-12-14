@@ -16,7 +16,7 @@ use openbutler_protocol::job::{HOST_CLOSED, HOST_DATA, HostClosed, HostData};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
 
-use super::definitions::HostedDefinition;
+use super::definitions::{HostedDefinition, HostedKind};
 use super::host_frame;
 use crate::sandbox::NativeSandbox;
 use crate::shell::capability;
@@ -65,12 +65,16 @@ pub(super) fn spawn_hosted(
     out_tx: &mpsc::Sender<Vec<u8>>,
     version: u32,
 ) -> Result<Spawned, String> {
+    if let HostedKind::Http { url, headers } = &definition.kind {
+        return spawn_tcp(url, headers, &definition.id, session_id, out_tx, version);
+    }
     let scratch = scratch_root();
     let _ = std::fs::create_dir_all(&scratch);
     let boundary = capability().boundary;
     #[cfg(windows)]
     {
-        if definition.command.contains('"') || definition.args.iter().any(|arg| arg.contains('"')) {
+        let (cmd_name, cmd_args, _) = stdio_fields(definition);
+        if cmd_name.contains('"') || cmd_args.iter().any(|arg| arg.contains('"')) {
             return Err(
                 "the hosted command contains a double quote, which the Windows shell shape \
                  cannot carry without altering it; the spawn was refused rather than changed"
@@ -104,16 +108,18 @@ pub(super) fn spawn_hosted(
 /// The definition env references resolved against this process's
 /// environment: a missing variable is omitted with a log line,
 /// never an empty secret.
-fn resolved_pairs(definition: &HostedDefinition) -> Vec<(String, String)> {
-    definition
-        .env_refs
+fn resolved_pairs(
+    id: &str,
+    env_refs: &std::collections::BTreeMap<String, String>,
+) -> Vec<(String, String)> {
+    env_refs
         .iter()
         .filter_map(|(name, variable)| match std::env::var(variable) {
             Ok(value) => Some((name.clone(), value)),
             Err(_) => {
                 eprintln!(
                     "openbutler-executor: hosted server {} environment variable {variable} is not set; omitting {name}",
-                    definition.id
+                    id
                 );
                 None
             }
@@ -121,11 +127,27 @@ fn resolved_pairs(definition: &HostedDefinition) -> Vec<(String, String)> {
         .collect()
 }
 
-fn joined(definition: &HostedDefinition) -> String {
-    if definition.args.is_empty() {
-        definition.command.clone()
+fn joined(command: &str, args: &[String]) -> String {
+    if args.is_empty() {
+        command.to_owned()
     } else {
-        format!("{} {}", definition.command, definition.args.join(" "))
+        format!("{command} {}", args.join(" "))
+    }
+}
+
+/// The stdio fields of a definition at the spawn sites that only
+/// ever run for stdio (HTTP definitions dial instead).
+fn stdio_fields(
+    definition: &HostedDefinition,
+) -> (&str, &[String], &std::collections::BTreeMap<String, String>) {
+    match &definition.kind {
+        HostedKind::Stdio {
+            command,
+            args,
+            env_refs,
+            ..
+        } => (command.as_str(), args.as_slice(), env_refs),
+        HostedKind::Http { .. } => unreachable!("stdio spawn for an http definition"),
     }
 }
 
@@ -141,31 +163,26 @@ fn wrap_hosted(
     workspace_root: &Path,
     scratch: &Path,
 ) -> (String, Vec<String>, PathBuf) {
+    let (cmd_name, cmd_args, _) = stdio_fields(definition);
     #[cfg(not(windows))]
-    let (program, arguments) = (definition.command.clone(), definition.args.clone());
+    let (program, arguments) = (cmd_name.to_owned(), cmd_args.to_vec());
     #[cfg(windows)]
     let (program, arguments) = {
         let shell = capability().shell.clone();
         let mut args = shell.launcher_args;
-        args.push(joined(definition));
+        args.push(joined(cmd_name, cmd_args));
         (shell.executable, args)
     };
     #[cfg(target_os = "linux")]
     if boundary == NativeSandbox::Bwrap {
-        let argv = crate::sandbox::bwrap_shell_argv(
-            &definition.command,
-            &definition.args,
-            cwd,
-            workspace_root,
-            scratch,
-        );
+        let argv =
+            crate::sandbox::bwrap_shell_argv(cmd_name, cmd_args, cwd, workspace_root, scratch);
         return ("bwrap".to_owned(), argv, cwd.to_path_buf());
     }
     #[cfg(target_os = "macos")]
     if boundary == NativeSandbox::Seatbelt {
         let profile = crate::sandbox::seatbelt_profile(workspace_root, scratch);
-        let argv =
-            crate::sandbox::seatbelt_shell_argv(&profile, &definition.command, &definition.args);
+        let argv = crate::sandbox::seatbelt_shell_argv(&profile, cmd_name, cmd_args);
         return ("sandbox-exec".to_owned(), argv, cwd.to_path_buf());
     }
     (program, arguments, cwd.to_path_buf())
@@ -201,7 +218,8 @@ fn apply_hosted_env(
         builder.env("SystemRoot", system_root);
         builder.env("LOCALAPPDATA", scratch.display().to_string());
     }
-    for (name, value) in resolved_pairs(definition) {
+    let (_, _, env_refs) = stdio_fields(definition);
+    for (name, value) in resolved_pairs(&definition.id, env_refs) {
         builder.env(name, value);
     }
     let scratch_text = scratch.display().to_string();
@@ -391,10 +409,15 @@ fn spawn_hosted_mxc(
     let shell = capability().shell.clone();
     // The cmd dialect takes the official MXC sample form: quoted
     // interpreter, /d /c, then the command tail unquoted.
-    let cmdline = format!("\"{}\" /d /c {}", shell.executable, joined(definition));
+    let (cmd_name, cmd_args, _) = stdio_fields(definition);
+    let cmdline = format!(
+        "\"{}\" /d /c {}",
+        shell.executable,
+        joined(cmd_name, cmd_args)
+    );
     let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_owned());
     let mut readonly_paths = vec![system_root.clone()];
-    if let Some(dir) = program_dir(&definition.command) {
+    if let Some(dir) = program_dir(cmd_name) {
         readonly_paths.push(dir);
     }
     let mut request = ContainerRequest::new(cmdline);
@@ -424,7 +447,7 @@ fn spawn_hosted_mxc(
             environment.push((key.to_owned(), value));
         }
     }
-    environment.extend(resolved_pairs(definition));
+    environment.extend(resolved_pairs(&definition.id, stdio_fields(definition).2));
     request.environment = Some(environment);
 
     let mut process = spawn(request, SpawnOptions { telemetry: None })
@@ -573,4 +596,211 @@ async fn stopped(stop: Arc<AtomicBool>) {
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
+}
+
+/// The dial target of an http definition's URL: the host and port
+/// this machine connects to. The path is the sidecar's business —
+/// the executor never parses the request beyond its head.
+fn dial_target(url: &str) -> Option<(String, u16)> {
+    let rest = url.strip_prefix("http://")?;
+    let authority = rest.split('/').next()?;
+    let authority = authority.rsplit('@').next()?;
+    if let Some(after) = authority.strip_prefix('[') {
+        let close = after.find(']')?;
+        let host = &after[..close];
+        if host.is_empty() {
+            return None;
+        }
+        let port = match after[close + 1..].strip_prefix(':') {
+            Some(port) => port.parse().ok()?,
+            None if after[close + 1..].is_empty() => 80,
+            None => return None,
+        };
+        return Some((host.to_owned(), port));
+    }
+    match authority.rsplit_once(':') {
+        Some((host, port)) if !host.is_empty() => Some((host.to_owned(), port.parse().ok()?)),
+        Some(_) => None,
+        None if !authority.is_empty() => Some((authority.to_owned(), 80)),
+        None => None,
+    }
+}
+
+/// Inserts the locally resolved header lines at the end of the
+/// first HTTP request head in `head`, keeping any body bytes that
+/// arrived with it. None while the head terminator has not arrived
+/// yet; the caller bounds the accumulated head.
+fn inject_headers(head: &[u8], lines: &[u8]) -> Option<Vec<u8>> {
+    let at = head.windows(4).position(|window| window == b"\r\n\r\n")?;
+    let mut out = Vec::with_capacity(head.len() + lines.len());
+    out.extend_from_slice(&head[..at + 2]);
+    out.extend_from_slice(lines);
+    out.extend_from_slice(&head[at + 2..]);
+    Some(out)
+}
+
+/// Opens one dialed HTTP endpoint for a relay session: connects
+/// to the definition's address and relays raw bytes both ways.
+/// The session task owns the write side — with header injection
+/// on the first request head, values resolved here so they never
+/// leave this machine — a reader task forwards response bytes as
+/// data frames, and the stop flag ends both.
+fn spawn_tcp(
+    url: &str,
+    headers: &std::collections::BTreeMap<String, String>,
+    server_id: &str,
+    session_id: &str,
+    out_tx: &mpsc::Sender<Vec<u8>>,
+    version: u32,
+) -> Result<Spawned, String> {
+    use std::net::ToSocketAddrs;
+
+    let (host, port) = dial_target(url)
+        .ok_or_else(|| format!("hosted server {server_id} has no dialable http address"))?;
+    let mut stream: Option<std::net::TcpStream> = None;
+    let mut last_error: Option<std::io::Error> = None;
+    for address in (host.as_str(), port)
+        .to_socket_addrs()
+        .map_err(|error| format!("resolving {host}:{port} failed: {error}"))?
+    {
+        match std::net::TcpStream::connect_timeout(&address, Duration::from_secs(10)) {
+            Ok(connected) => {
+                stream = Some(connected);
+                break;
+            }
+            Err(error) => last_error = Some(error),
+        }
+    }
+    let stream = stream.ok_or_else(|| {
+        format!(
+            "connecting to {host}:{port} failed: {}",
+            last_error
+                .map(|error| error.to_string())
+                .unwrap_or_else(|| "no address resolved".to_owned())
+        )
+    })?;
+    let shutdown_stream = stream
+        .try_clone()
+        .map_err(|error| format!("preparing the connection failed: {error}"))?;
+    let _ = stream.set_nodelay(true);
+    let tokio_stream = tokio::net::TcpStream::from_std(stream)
+        .map_err(|error| format!("adopting the connection failed: {error}"))?;
+    let (mut read_half, mut write_half) = tokio::io::split(tokio_stream);
+
+    let header_lines: Vec<u8> = headers
+        .iter()
+        .filter_map(|(name, variable)| match std::env::var(variable) {
+            Ok(value) => Some(format!("{name}: {value}\r\n")),
+            Err(_) => {
+                eprintln!(
+                    "openbutler-executor: hosted server {server_id} header {name} environment variable {variable} is not set; omitting it"
+                );
+                None
+            }
+        })
+        .collect::<String>()
+        .into_bytes();
+
+    let (eof_tx, mut eof_rx) = tokio::sync::oneshot::channel::<()>();
+    let reader_tx = out_tx.clone();
+    let reader_sid = session_id.to_owned();
+    tokio::spawn(async move {
+        let mut buffer = [0u8; 8192];
+        loop {
+            match read_half.read(&mut buffer).await {
+                Ok(0) | Err(_) => break,
+                Ok(count) => {
+                    let frame = host_frame(
+                        HOST_DATA,
+                        &HostData {
+                            session_id: reader_sid.clone(),
+                            data_base64: base64::engine::general_purpose::STANDARD
+                                .encode(&buffer[..count]),
+                        },
+                        version,
+                        &reader_sid,
+                    );
+                    if let Some(frame) = frame
+                        && reader_tx.send(frame).await.is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+        let _ = eof_tx.send(());
+    });
+
+    let (input_tx, mut input_rx) = mpsc::channel::<Vec<u8>>(64);
+    let stop = Arc::new(AtomicBool::new(false));
+    let task_stop = Arc::clone(&stop);
+    let task_tx = out_tx.clone();
+    let task_sid = session_id.to_owned();
+    tokio::spawn(async move {
+        let mut head: Vec<u8> = Vec::new();
+        let mut injected = header_lines.is_empty();
+        let mut input_open = true;
+        let mut ended_by_eof = false;
+        let mut stopped = false;
+        'outer: loop {
+            if task_stop.load(Ordering::SeqCst) {
+                stopped = true;
+                break;
+            }
+            tokio::select! {
+                input = input_rx.recv(), if input_open => match input {
+                    Some(bytes) => {
+                        if injected {
+                            if write_half.write_all(&bytes).await.is_err() {
+                                break 'outer;
+                            }
+                        } else {
+                            head.extend_from_slice(&bytes);
+                            if head.len() > 65536 {
+                                eprintln!(
+                                    "openbutler-executor: hosted server {task_sid} request head exceeded 64 KiB before its terminator; closing"
+                                );
+                                break 'outer;
+                            }
+                            if let Some(out) = inject_headers(&head, &header_lines) {
+                                if write_half.write_all(&out).await.is_err() {
+                                    break 'outer;
+                                }
+                                let _ = write_half.flush().await;
+                                head.clear();
+                                injected = true;
+                            }
+                        }
+                    }
+                    None => {
+                        input_open = false;
+                    }
+                },
+                eof = &mut eof_rx => {
+                    let _ = eof;
+                    ended_by_eof = true;
+                    break;
+                }
+            }
+        }
+        let _ = shutdown_stream.shutdown(std::net::Shutdown::Both);
+        let _ = write_half.flush().await;
+        let closed = HostClosed {
+            session_id: task_sid.clone(),
+            error: if ended_by_eof && !stopped {
+                None
+            } else {
+                Some("hosted server stopped".to_owned())
+            },
+        };
+        if let Some(frame) = host_frame(HOST_CLOSED, &closed, version, &task_sid) {
+            let _ = task_tx.send(frame).await;
+        }
+    });
+
+    Ok(Spawned {
+        boundary: "direct",
+        input: InputSender::Tokio(input_tx),
+        stop,
+    })
 }

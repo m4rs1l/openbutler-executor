@@ -2,10 +2,10 @@
 //!
 //! `list` answers structured JSON, `add`/`remove` validate through
 //! the loader's parser and rewrite the file atomically. Errors
-//! travel as codes (`http_not_supported_here`, `already_exists`,
-//! `not_found`, `limit_reached`, `invalid_definition`, `io_error`,
-//! `usage`) — the caller renders sentences in its own syntax;
-//! this module knows no command syntax beyond its own flags.
+//! travel as codes (`already_exists`, `not_found`, `limit_reached`,
+//! `invalid_definition`, `io_error`, `usage`) — the caller renders
+//! sentences in its own syntax; this module knows no command
+//! syntax beyond its own flags.
 //! Exit classes mirror the lifecycle verbs: 0 ok, 1 refusal.
 
 use std::collections::BTreeMap;
@@ -14,7 +14,8 @@ use std::path::Path;
 use serde_json::json;
 
 use super::definitions::{
-    HostedDefinition, HostedWriteError, add_definition, load_definitions, remove_definition,
+    HostedDefinition, HostedKind, HostedWriteError, add_definition, load_definitions,
+    remove_definition,
 };
 
 fn print_error(code: &str, message: &str) -> i32 {
@@ -33,35 +34,49 @@ fn print_write_error(error: &HostedWriteError) -> i32 {
 fn list(data_dir: &Path) -> i32 {
     let servers: Vec<serde_json::Value> = load_definitions(data_dir)
         .iter()
-        .map(|definition| {
-            json!({
+        .map(|definition| match &definition.kind {
+            HostedKind::Stdio {
+                command,
+                args,
+                env_refs,
+                cwd,
+            } => json!({
                 "id": definition.id,
-                "command": definition.command,
-                "args": definition.args,
-                "cwd": definition.cwd,
-                "env": definition.env_refs.keys().collect::<Vec<_>>(),
-            })
+                "transport": "stdio",
+                "command": command,
+                "args": args,
+                "cwd": cwd,
+                "env": env_refs.keys().collect::<Vec<_>>(),
+            }),
+            HostedKind::Http { url, headers } => json!({
+                "id": definition.id,
+                "transport": "http",
+                "url": url,
+                "headers": headers.keys().collect::<Vec<_>>(),
+            }),
         })
         .collect();
     println!("{}", json!({ "ok": true, "servers": servers }));
     0
 }
 
-/// `mcp add <id> --command <cmd> [--arg <v>]... [--env <N=V>]... [--cwd <path>]`:
-/// the stdio shape only. `--url` refuses with the
-/// `http_not_supported_here` code — HTTP servers are remote
-/// processes and belong to the daemon's scope.
+/// `mcp add <id> --command <cmd> [--arg <v>]... [--env <N=V>]... [--cwd <path>]`
+/// for a stdio server, or `--url <http://...>` plus repeatable
+/// `--header <Name=ENVVAR>` for an HTTP one. The two shapes never
+/// mix in one definition.
 fn add(args: &[String], data_dir: &Path) -> i32 {
     let mut id: Option<String> = None;
     let mut command: Option<String> = None;
     let mut command_args: Vec<String> = Vec::new();
     let mut env_refs: BTreeMap<String, String> = BTreeMap::new();
     let mut cwd: Option<String> = None;
+    let mut url: Option<String> = None;
+    let mut headers: BTreeMap<String, String> = BTreeMap::new();
     let mut index = 0;
     while index < args.len() {
         let arg = &args[index];
         match arg.as_str() {
-            "--command" | "--arg" | "--env" | "--cwd" | "--url" => {
+            "--command" | "--arg" | "--env" | "--cwd" | "--url" | "--header" => {
                 let Some(value) = args.get(index + 1) else {
                     return print_error("usage", &format!("{arg} needs a value"));
                 };
@@ -69,17 +84,19 @@ fn add(args: &[String], data_dir: &Path) -> i32 {
                     "--command" => command = Some(value.clone()),
                     "--arg" => command_args.push(value.clone()),
                     "--cwd" => cwd = Some(value.clone()),
-                    "--url" => {
-                        return print_write_error(&HostedWriteError::HttpNotSupported);
-                    }
-                    "--env" => {
+                    "--url" => url = Some(value.clone()),
+                    "--env" | "--header" => {
                         let Some((name, reference)) = value.split_once('=') else {
                             return print_error(
                                 "usage",
-                                &format!("--env expects NAME=VAR, got \"{value}\""),
+                                &format!("{arg} expects NAME=VAR, got \"{value}\""),
                             );
                         };
-                        env_refs.insert(name.to_owned(), reference.to_owned());
+                        if arg == "--env" {
+                            env_refs.insert(name.to_owned(), reference.to_owned());
+                        } else {
+                            headers.insert(name.to_owned(), reference.to_owned());
+                        }
                     }
                     _ => unreachable!("flag set is closed above"),
                 }
@@ -100,15 +117,34 @@ fn add(args: &[String], data_dir: &Path) -> i32 {
     let Some(id) = id else {
         return print_error("usage", "mcp add needs a server id");
     };
-    let Some(command) = command else {
-        return print_error("usage", "mcp add needs --command");
+    let kind = match (command, url) {
+        (Some(_), Some(_)) => {
+            return print_error("usage", "mcp add takes either --command or --url, not both");
+        }
+        (Some(command), None) => {
+            if !headers.is_empty() {
+                return print_error("usage", "--header belongs to the --url shape");
+            }
+            HostedKind::Stdio {
+                command,
+                args: command_args,
+                env_refs,
+                cwd,
+            }
+        }
+        (None, Some(url)) => {
+            if !env_refs.is_empty() || !command_args.is_empty() || cwd.is_some() {
+                return print_error("usage", "--env/--arg/--cwd belong to the --command shape");
+            }
+            HostedKind::Http { url, headers }
+        }
+        (None, None) => {
+            return print_error("usage", "mcp add needs --command or --url");
+        }
     };
     let definition = HostedDefinition {
         id: id.clone(),
-        command,
-        args: command_args,
-        env_refs,
-        cwd,
+        kind,
     };
     match add_definition(data_dir, &definition) {
         Ok(()) => {
@@ -156,7 +192,7 @@ pub(crate) fn run_mcp_verb(args: &[String], data_dir: &Path) -> i32 {
         Some("remove") => remove(&args[1..], data_dir),
         _ => print_error(
             "usage",
-            "usage: mcp list | mcp add <id> --command <command> | mcp remove <id>",
+            "usage: mcp list | mcp add <id> (--command <command> | --url <url>) | mcp remove <id>",
         ),
     }
 }
@@ -181,10 +217,12 @@ mod tests {
     fn definition(id: &str) -> HostedDefinition {
         HostedDefinition {
             id: id.to_owned(),
-            command: "node".to_owned(),
-            args: vec!["server.mjs".to_owned()],
-            env_refs: BTreeMap::from([("TOKEN".to_owned(), "HOST_TOKEN".to_owned())]),
-            cwd: None,
+            kind: HostedKind::Stdio {
+                command: "node".to_owned(),
+                args: vec!["server.mjs".to_owned()],
+                env_refs: BTreeMap::from([("TOKEN".to_owned(), "HOST_TOKEN".to_owned())]),
+                cwd: None,
+            },
         }
     }
 
@@ -235,7 +273,7 @@ mod tests {
     }
 
     #[test]
-    fn the_url_flag_refuses_with_the_http_code() {
+    fn an_https_url_refuses_and_an_http_add_round_trips() {
         let dir = dir();
         let code = add(
             &[
@@ -247,9 +285,28 @@ mod tests {
         );
         assert_eq!(code, 1);
         assert!(load_definitions(&dir).is_empty(), "nothing was written");
+
+        let code = add(
+            &[
+                "lan".to_owned(),
+                "--url".to_owned(),
+                "http://192.168.1.50:3000/mcp".to_owned(),
+                "--header".to_owned(),
+                "Authorization=LAN_TOKEN".to_owned(),
+            ],
+            &dir,
+        );
+        assert_eq!(code, 0);
+        let loaded = load_definitions(&dir);
         assert_eq!(
-            HostedWriteError::HttpNotSupported.code(),
-            "http_not_supported_here"
+            loaded,
+            vec![HostedDefinition {
+                id: "lan".to_owned(),
+                kind: HostedKind::Http {
+                    url: "http://192.168.1.50:3000/mcp".to_owned(),
+                    headers: BTreeMap::from([("Authorization".to_owned(), "LAN_TOKEN".to_owned())]),
+                },
+            }]
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

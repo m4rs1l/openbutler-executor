@@ -132,8 +132,16 @@ async fn send<W: tokio::io::AsyncWrite + Unpin>(writer: &mut W, frame: &[u8]) {
 }
 
 fn spawn_serve(dir: &Path) -> Child {
-    Command::new(env!("CARGO_BIN_EXE_openbutler-executor"))
-        .env("OPENBUTLER_DATA_DIR", dir)
+    spawn_serve_env(dir, &[])
+}
+
+fn spawn_serve_env(dir: &Path, extra_env: &[(&str, &str)]) -> Child {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_openbutler-executor"));
+    command.env("OPENBUTLER_DATA_DIR", dir);
+    for (name, value) in extra_env {
+        command.env(name, value);
+    }
+    command
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
@@ -560,6 +568,174 @@ async fn a_typed_cancel_stops_a_running_job() {
     let _ = serve.kill();
     assert_eq!(result_state, "cancelled");
     let _ = serve.wait();
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&workspace);
+}
+
+/// The dialed HTTP endpoint end to end: an http definition is
+/// reported at subscribe with its URL, `host.open` dials the
+/// address on this machine, the locally resolved header is
+/// injected into the first request head (even when it arrives
+/// split across input frames), and response bytes relay back.
+#[tokio::test]
+async fn a_hosted_http_server_dials_and_injects_headers() {
+    use base64::Engine as _;
+    use openbutler_protocol::job::{
+        HOST_CLOSE, HOST_CLOSED, HOST_DATA, HOST_INPUT, HOST_OPEN, HOST_OPENED, HostClose,
+        HostInput, HostOpen,
+    };
+
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("bind probe");
+    let port = probe.local_addr().expect("addr").port();
+    drop(probe);
+
+    let dir = temp_data_dir("hosted-http");
+    write_credential(&dir);
+    let workspace = temp_data_dir("hosted-http-ws");
+    let headers_out = workspace.join("seen.jsonl");
+    let fixture_source = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures")
+        .join("hosted-http.mjs");
+    let mut fixture_server = Command::new("node")
+        .arg(&fixture_source)
+        .env("OB_TEST_PORT", port.to_string())
+        .env("OB_TEST_HEADERS_OUT", &headers_out)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("fixture http server");
+    std::fs::write(
+        dir.join("mcp.yaml"),
+        format!(
+            "lan:\n  transport: http\n  url: http://127.0.0.1:{port}/mcp\n  headers:\n    Authorization: OB_LAN_TOKEN\n"
+        ),
+    )
+    .expect("definitions");
+
+    let endpoint = openbutler_protocol::endpoint::endpoint_for(&dir);
+    let server = bind_pipe(&endpoint.socket_name());
+    let mut serve = spawn_serve_env(&dir, &[("OB_LAN_TOKEN", "s3cr3t-value")]);
+    let (mut reader, mut writer) = accept(server).await;
+
+    let hello = parse(&read_frame(&mut reader).await.expect("hello frame"));
+    send(
+        &mut writer,
+        &response(
+            &hello.id,
+            true,
+            json!({ "chosenVersion": EXECUTOR_PROTOCOL_VERSION }),
+        ),
+    )
+    .await;
+    let auth = parse(&read_frame(&mut reader).await.expect("auth frame"));
+    send(
+        &mut writer,
+        &response(&auth.id, true, json!({ "authenticated": true })),
+    )
+    .await;
+    let subscribe = parse(&read_frame(&mut reader).await.expect("subscribe frame"));
+    assert_eq!(subscribe.payload["hostedServers"][0]["id"], "lan");
+    assert_eq!(subscribe.payload["hostedServers"][0]["transport"], "http");
+    assert_eq!(
+        subscribe.payload["hostedServers"][0]["url"],
+        format!("http://127.0.0.1:{port}/mcp")
+    );
+    send(
+        &mut writer,
+        &response(&subscribe.id, true, json!({ "subscribed": true })),
+    )
+    .await;
+
+    let send_frame = |action: &str, payload: serde_json::Value| {
+        let mut frame = DaemonRequest::new("s1", action);
+        frame.version = EXECUTOR_PROTOCOL_VERSION;
+        frame.payload = payload.as_object().expect("payload object").clone();
+        let mut bytes = serde_json::to_vec(&frame).expect("frame encodes");
+        bytes.push(b'\n');
+        bytes
+    };
+    send(
+        &mut writer,
+        &send_frame(
+            HOST_OPEN,
+            serde_json::to_value(HostOpen {
+                session_id: "s1".to_owned(),
+                server_id: "lan".to_owned(),
+                workspace_root: workspace.display().to_string(),
+            })
+            .expect("open value"),
+        ),
+    )
+    .await;
+
+    let request_head = "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\n\r\n{}";
+    let (first, second) = request_head.split_at(request_head.len() / 2);
+    let mut opened_ok = false;
+    let mut echoed = String::new();
+    loop {
+        let frame = tokio::time::timeout(Duration::from_secs(10), read_frame(&mut reader))
+            .await
+            .expect("frame before deadline")
+            .expect("frame present");
+        let request = parse(&frame);
+        match request.action.as_str() {
+            HOST_OPENED => {
+                assert_eq!(request.payload["boundary"], "direct");
+                opened_ok = request.payload["ok"].as_bool() == Some(true);
+                assert!(opened_ok, "opened: {:?}", request.payload);
+                for part in [first, second] {
+                    let input = HostInput {
+                        session_id: "s1".to_owned(),
+                        data_base64: base64::engine::general_purpose::STANDARD.encode(part),
+                    };
+                    send(
+                        &mut writer,
+                        &send_frame(
+                            HOST_INPUT,
+                            serde_json::to_value(&input).expect("input value"),
+                        ),
+                    )
+                    .await;
+                }
+            }
+            HOST_DATA => {
+                let decoded = base64::engine::general_purpose::STANDARD
+                    .decode(request.payload["dataBase64"].as_str().expect("dataBase64"))
+                    .expect("bytes");
+                echoed.push_str(&String::from_utf8_lossy(&decoded));
+                if echoed.contains("s3cr3t-value") {
+                    send(
+                        &mut writer,
+                        &send_frame(
+                            HOST_CLOSE,
+                            serde_json::to_value(HostClose {
+                                session_id: "s1".to_owned(),
+                            })
+                            .expect("close value"),
+                        ),
+                    )
+                    .await;
+                }
+            }
+            HOST_CLOSED => break,
+            other => panic!("unexpected frame {other}"),
+        }
+    }
+    assert!(opened_ok);
+    assert!(
+        echoed.contains("s3cr3t-value"),
+        "the response rode the relay back: {echoed}"
+    );
+    let seen = std::fs::read_to_string(&headers_out).expect("server saw the request");
+    assert!(
+        seen.contains("s3cr3t-value"),
+        "the injected header reached the server: {seen}"
+    );
+    let _ = serve.kill();
+    let _ = serve.wait();
+    let _ = fixture_server.kill();
+    let _ = fixture_server.wait();
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&workspace);
 }

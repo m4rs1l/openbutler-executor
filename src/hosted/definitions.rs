@@ -8,25 +8,65 @@
 //! sandbox wrap a job runs under and relays raw bytes both ways;
 //! it never parses the stream, so it stays tool-blind.
 //!
-//! Only stdio servers host locally: an HTTP server is a remote
-//! process the sidecar connects to directly, and its definition
-//! (URL, resolved headers) staying on this machine is the point.
+//! A stdio server hosts as a spawned process under the sandbox
+//! wrap. An HTTP server hosts as a dialed endpoint: this machine
+//! connects to the definition's address and relays raw bytes, the
+//! sidecar speaks HTTP over the tunnel, and header values resolve
+//! here — never on the daemon host.
 
 use std::collections::BTreeMap;
 use std::path::Path;
 
 use serde_json::Value;
 
-/// One hosted server definition as this machine wrote it: env
-/// entries are references (host variable names), resolved against
-/// this process's environment at spawn.
+/// One hosted server definition as this machine wrote it. Env and
+/// header entries are references (host variable names), resolved
+/// against this process's environment when a session opens —
+/// values never travel in the definition itself.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostedDefinition {
     pub id: String,
-    pub command: String,
-    pub args: Vec<String>,
-    pub env_refs: BTreeMap<String, String>,
-    pub cwd: Option<String>,
+    pub kind: HostedKind,
+}
+
+/// How one hosted server runs on this machine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostedKind {
+    /// Spawned as a process under the sandbox wrap; framed bytes
+    /// ride its stdin/stdout.
+    Stdio {
+        command: String,
+        args: Vec<String>,
+        env_refs: BTreeMap<String, String>,
+        cwd: Option<String>,
+    },
+    /// Dialed as a TCP endpoint: the executor connects to `url`'s
+    /// authority and relays raw bytes; the sidecar speaks HTTP
+    /// over the tunnel and this machine injects the resolved
+    /// `headers` (name -> environment variable name) into each
+    /// request head locally.
+    Http {
+        url: String,
+        headers: BTreeMap<String, String>,
+    },
+}
+
+impl HostedDefinition {
+    /// The wire transport word subscribe reports.
+    pub fn transport(&self) -> &'static str {
+        match &self.kind {
+            HostedKind::Stdio { .. } => "stdio",
+            HostedKind::Http { .. } => "http",
+        }
+    }
+
+    /// The dial address of an HTTP definition, when it is one.
+    pub fn url(&self) -> Option<&str> {
+        match &self.kind {
+            HostedKind::Stdio { .. } => None,
+            HostedKind::Http { url, .. } => Some(url.as_str()),
+        }
+    }
 }
 
 /// The content hash subscribe reports for one definition: the
@@ -63,6 +103,60 @@ fn valid_env_name(name: &str) -> bool {
     chars.all(|character| character.is_ascii_alphanumeric() || character == '_')
 }
 
+fn valid_header_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.chars().all(|character| {
+            character.is_ascii_alphanumeric() || "!#$%&'*+-.^_`|~".contains(character)
+        })
+}
+
+/// The authority (host:port) an http:// URL dials on this machine:
+/// the segment between the scheme and the first path separator.
+/// Returns None for anything that is not a plain http:// address
+/// with a non-empty authority.
+fn http_authority(url: &str) -> Option<String> {
+    let rest = url.strip_prefix("http://")?;
+    let authority = rest.split('/').next().unwrap_or("");
+    let authority = authority.rsplit('@').next().unwrap_or("");
+    if authority.is_empty() {
+        return None;
+    }
+    // Port, when present, must be numeric and in range.
+    let host_port = if let Some(rest) = authority.strip_prefix('[') {
+        // IPv6 literal: [addr]:port or [addr]
+        let close = rest.find(']')?;
+        match rest[close + 1..].strip_prefix(':') {
+            Some(port) => {
+                if !valid_port(port) {
+                    return None;
+                }
+            }
+            None if !rest[close + 1..].is_empty() => return None,
+            _ => {}
+        }
+        &authority[..authority.find(']').unwrap_or(0) + 1]
+    } else if let Some((_, port)) = authority.rsplit_once(':') {
+        if !valid_port(port) {
+            return None;
+        }
+        authority
+    } else {
+        authority
+    };
+    if host_port.is_empty() || host_port.eq_ignore_ascii_case("[]") {
+        return None;
+    }
+    Some(authority.to_owned())
+}
+
+fn valid_port(port: &str) -> bool {
+    !port.is_empty()
+        && port.bytes().all(|byte| byte.is_ascii_digit())
+        && port
+            .parse::<u32>()
+            .is_ok_and(|value| (1..=65535).contains(&value))
+}
+
 fn parse_definition(id: &str, raw: &Value) -> Option<HostedDefinition> {
     let refuse = |reason: &str| {
         eprintln!("openbutler-executor: hosted server {id} skipped: {reason}");
@@ -74,67 +168,113 @@ fn parse_definition(id: &str, raw: &Value) -> Option<HostedDefinition> {
     let Some(record) = raw.as_object() else {
         return refuse("must be a mapping");
     };
-    let allowed = ["transport", "command", "args", "env", "cwd"];
-    for key in record.keys() {
-        if !allowed.contains(&key.as_str()) {
-            return refuse(&format!("\"{key}\" is not a hosted setting"));
+    let closed = |allowed: &[&str]| -> Option<()> {
+        for key in record.keys() {
+            if !allowed.contains(&key.as_str()) {
+                eprintln!(
+                    "openbutler-executor: hosted server {id} skipped: \"{key}\" is not a hosted setting"
+                );
+                return None;
+            }
         }
-    }
+        Some(())
+    };
     match record.get("transport").and_then(Value::as_str) {
-        Some("stdio") => {}
-        Some(other) => {
-            return refuse(&format!(
-                "transport \"{other}\" does not host locally (only stdio runs on this machine)"
-            ));
-        }
-        _ => return refuse("transport must be stdio"),
-    }
-    let command = record.get("command").and_then(Value::as_str).unwrap_or("");
-    if command.trim().is_empty() {
-        return refuse("command must be a non-empty executable name");
-    }
-    let args = match record.get("args") {
-        None | Some(Value::Null) => Vec::new(),
-        Some(Value::Array(items)) => {
-            let mut out = Vec::new();
-            for item in items {
-                match item.as_str() {
-                    Some(text) => out.push(text.to_owned()),
-                    None => return refuse("args must be strings"),
-                }
+        Some("stdio") => {
+            closed(&["transport", "command", "args", "env", "cwd"])?;
+            let command = record.get("command").and_then(Value::as_str).unwrap_or("");
+            if command.trim().is_empty() {
+                return refuse("command must be a non-empty executable name");
             }
-            out
-        }
-        Some(_) => return refuse("args must be an array of strings"),
-    };
-    let mut env_refs = BTreeMap::new();
-    match record.get("env") {
-        None | Some(Value::Null) => {}
-        Some(Value::Object(map)) => {
-            for (name, reference) in map {
-                let Some(reference) = reference.as_str() else {
-                    return refuse("env values must be environment-variable names");
-                };
-                if !valid_env_name(name) || !valid_env_name(reference) {
-                    return refuse("env must map environment names to environment-variable names");
+            let args = match record.get("args") {
+                None | Some(Value::Null) => Vec::new(),
+                Some(Value::Array(items)) => {
+                    let mut out = Vec::new();
+                    for item in items {
+                        match item.as_str() {
+                            Some(text) => out.push(text.to_owned()),
+                            None => return refuse("args must be strings"),
+                        }
+                    }
+                    out
                 }
-                env_refs.insert(name.clone(), reference.to_owned());
+                Some(_) => return refuse("args must be an array of strings"),
+            };
+            let mut env_refs = BTreeMap::new();
+            match record.get("env") {
+                None | Some(Value::Null) => {}
+                Some(Value::Object(map)) => {
+                    for (name, reference) in map {
+                        let Some(reference) = reference.as_str() else {
+                            return refuse("env values must be environment-variable names");
+                        };
+                        if !valid_env_name(name) || !valid_env_name(reference) {
+                            return refuse(
+                                "env must map environment names to environment-variable names",
+                            );
+                        }
+                        env_refs.insert(name.clone(), reference.to_owned());
+                    }
+                }
+                Some(_) => return refuse("env must be a mapping"),
             }
+            let cwd = match record.get("cwd") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(text)) if !text.trim().is_empty() => Some(text.clone()),
+                _ => return refuse("cwd must be a non-empty path"),
+            };
+            Some(HostedDefinition {
+                id: id.to_owned(),
+                kind: HostedKind::Stdio {
+                    command: command.to_owned(),
+                    args,
+                    env_refs,
+                    cwd,
+                },
+            })
         }
-        Some(_) => return refuse("env must be a mapping"),
+        Some("http") => {
+            closed(&["transport", "url", "headers"])?;
+            let url = record.get("url").and_then(Value::as_str).unwrap_or("");
+            if url.starts_with("https://") {
+                return refuse(
+                    "https servers do not host locally (only plain http:// addresses on this machine)",
+                );
+            }
+            if http_authority(url).is_none() {
+                return refuse("url must be an http:// address with a host on this machine");
+            }
+            let mut headers = BTreeMap::new();
+            match record.get("headers") {
+                None | Some(Value::Null) => {}
+                Some(Value::Object(map)) => {
+                    for (name, reference) in map {
+                        let Some(reference) = reference.as_str() else {
+                            return refuse("header values must be environment-variable names");
+                        };
+                        if !valid_header_name(name) || !valid_env_name(reference) {
+                            return refuse(
+                                "headers must map header names to environment-variable names",
+                            );
+                        }
+                        headers.insert(name.clone(), reference.to_owned());
+                    }
+                }
+                Some(_) => return refuse("headers must be a mapping"),
+            }
+            Some(HostedDefinition {
+                id: id.to_owned(),
+                kind: HostedKind::Http {
+                    url: url.to_owned(),
+                    headers,
+                },
+            })
+        }
+        Some(other) => refuse(&format!(
+            "transport \"{other}\" does not host locally (only stdio and http run on this machine)"
+        )),
+        _ => refuse("transport must be stdio or http"),
     }
-    let cwd = match record.get("cwd") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(text)) if !text.trim().is_empty() => Some(text.clone()),
-        _ => return refuse("cwd must be a non-empty path"),
-    };
-    Some(HostedDefinition {
-        id: id.to_owned(),
-        command: command.to_owned(),
-        args,
-        env_refs,
-        cwd,
-    })
 }
 
 /// The hosted definitions this machine wrote, parsed closed-shape.
@@ -188,9 +328,6 @@ pub const MAX_HOSTED_SERVERS: usize = 16;
 /// any caller's command syntax.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HostedWriteError {
-    /// An HTTP-family server was offered for local hosting: only
-    /// processes this machine spawns belong in this file.
-    HttpNotSupported,
     /// The candidate definition (or the file) failed the same
     /// closed-schema parse the loader applies at serve time.
     Invalid(String),
@@ -208,7 +345,6 @@ impl HostedWriteError {
     /// The stable machine-readable code for this refusal.
     pub fn code(&self) -> &'static str {
         match self {
-            Self::HttpNotSupported => "http_not_supported_here",
             Self::Invalid(_) => "invalid_definition",
             Self::AlreadyExists(_) => "already_exists",
             Self::NotFound(_) => "not_found",
@@ -220,9 +356,6 @@ impl HostedWriteError {
     /// The factual message behind the code (no caller syntax in it).
     pub fn message(&self) -> String {
         match self {
-            Self::HttpNotSupported => {
-                "only stdio servers host locally; HTTP servers are remote processes".to_owned()
-            }
             Self::Invalid(reason) => reason.clone(),
             Self::AlreadyExists(id) => format!("hosted server \"{id}\" is already defined"),
             Self::NotFound(id) => {
@@ -291,27 +424,49 @@ fn save_document(
 /// [`parse_definition`] reads back.
 fn definition_value(definition: &HostedDefinition) -> Value {
     let mut record = serde_json::Map::new();
-    record.insert("transport".to_owned(), Value::String("stdio".to_owned()));
-    record.insert(
-        "command".to_owned(),
-        Value::String(definition.command.clone()),
-    );
-    record.insert(
-        "args".to_owned(),
-        Value::Array(definition.args.iter().cloned().map(Value::String).collect()),
-    );
-    record.insert(
-        "env".to_owned(),
-        Value::Object(
-            definition
-                .env_refs
-                .iter()
-                .map(|(name, reference)| (name.clone(), Value::String(reference.clone())))
-                .collect(),
-        ),
-    );
-    if let Some(cwd) = &definition.cwd {
-        record.insert("cwd".to_owned(), Value::String(cwd.clone()));
+    match &definition.kind {
+        HostedKind::Stdio {
+            command,
+            args,
+            env_refs,
+            cwd,
+        } => {
+            record.insert("transport".to_owned(), Value::String("stdio".to_owned()));
+            record.insert("command".to_owned(), Value::String(command.clone()));
+            record.insert(
+                "args".to_owned(),
+                Value::Array(args.iter().cloned().map(Value::String).collect()),
+            );
+            record.insert(
+                "env".to_owned(),
+                Value::Object(
+                    env_refs
+                        .iter()
+                        .map(|(name, reference)| (name.clone(), Value::String(reference.clone())))
+                        .collect(),
+                ),
+            );
+            if let Some(cwd) = cwd {
+                record.insert("cwd".to_owned(), Value::String(cwd.clone()));
+            }
+        }
+        HostedKind::Http { url, headers } => {
+            record.insert("transport".to_owned(), Value::String("http".to_owned()));
+            record.insert("url".to_owned(), Value::String(url.clone()));
+            if !headers.is_empty() {
+                record.insert(
+                    "headers".to_owned(),
+                    Value::Object(
+                        headers
+                            .iter()
+                            .map(|(name, reference)| {
+                                (name.clone(), Value::String(reference.clone()))
+                            })
+                            .collect(),
+                    ),
+                );
+            }
+        }
     }
     Value::Object(record)
 }
@@ -380,14 +535,26 @@ mod tests {
         assert_eq!(definitions.len(), 1);
         let definition = &definitions[0];
         assert_eq!(definition.id, "echo");
-        assert_eq!(definition.command, "node");
-        assert_eq!(definition.args, ["server.mjs"]);
+        let HostedKind::Stdio {
+            command,
+            args,
+            env_refs,
+            cwd,
+        } = &definition.kind
+        else {
+            panic!("stdio kind");
+        };
+        assert_eq!(command, "node");
         assert_eq!(
-            definition.env_refs.get("TOKEN").map(String::as_str),
+            args.iter().map(String::as_str).collect::<Vec<_>>(),
+            ["server.mjs"]
+        );
+        assert_eq!(
+            env_refs.get("TOKEN").map(String::as_str),
             Some("HOST_TOKEN"),
             "references stay names; values resolve at spawn"
         );
-        assert_eq!(definition.cwd.as_deref(), Some("/tmp/work"));
+        assert_eq!(cwd.as_deref(), Some("/tmp/work"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -404,6 +571,25 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["good"],
             "only the valid stdio entry hosts"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_http_definition_loads_with_header_refs_and_https_refuses() {
+        let dir = dir_with(
+            "lan:\n  transport: http\n  url: http://192.168.1.50:3000/mcp\n  headers:\n    Authorization: LAN_TOKEN\nsecure:\n  transport: http\n  url: https://h/mcp\n",
+        );
+        let definitions = load_definitions(&dir);
+        assert_eq!(definitions.len(), 1, "https never hosts locally");
+        let HostedKind::Http { url, headers } = &definitions[0].kind else {
+            panic!("http kind");
+        };
+        assert_eq!(url, "http://192.168.1.50:3000/mcp");
+        assert_eq!(
+            headers.get("Authorization").map(String::as_str),
+            Some("LAN_TOKEN"),
+            "header values stay env references, resolved at connect"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
