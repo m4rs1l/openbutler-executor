@@ -50,6 +50,7 @@ pub fn seatbelt_profile(workspace_root: &Path, scratch_root: &Path) -> String {
  (subpath "/usr/sbin")
  (subpath "/usr/lib")
  (subpath "/usr/libexec")
+ (subpath "/usr/local")
  (subpath "/usr/share")
  (subpath "/System")
  (subpath "/Library")

@@ -37,6 +37,9 @@ pub async fn dial_and_subscribe(data_dir: &Path) -> Result<(), String> {
     // disconnect — serializes through this one writer, so the
     // staging file can never race itself.
     let registry: JobRegistry = Arc::new(Mutex::new(HashMap::new()));
+    // Hosted sessions likewise: definitions load once per serve,
+    // and a redial re-reports them at subscribe.
+    let hosted = crate::hosted::HostedSessions::load(data_dir);
     let (jobs_tx, mut jobs_rx) = mpsc::channel::<Vec<String>>(128);
     let jobs_dir = data_dir.to_path_buf();
     let jobs_writer = tokio::spawn(async move {
@@ -48,7 +51,7 @@ pub async fn dial_and_subscribe(data_dir: &Path) -> Result<(), String> {
     });
     let mut attempt: u32 = 0;
     let sentence = loop {
-        match dial_once(data_dir, &registry, &jobs_tx).await {
+        match dial_once(data_dir, &registry, &jobs_tx, &hosted).await {
             Ok(()) => {
                 attempt = 0;
                 tokio::time::sleep(retry_sleep(attempt)).await;

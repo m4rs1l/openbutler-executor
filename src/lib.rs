@@ -19,6 +19,7 @@
 pub mod cli;
 pub(crate) mod connection;
 pub(crate) mod credential;
+pub(crate) mod hosted;
 pub(crate) mod lifecycle;
 pub mod platform;
 pub(crate) mod runner;

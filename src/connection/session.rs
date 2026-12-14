@@ -9,7 +9,8 @@ use std::sync::{Arc, Mutex};
 
 use openbutler_protocol::envelope::{DaemonRequest, DaemonResponse};
 use openbutler_protocol::job::{
-    EXECUTOR_HELLO, EXECUTOR_SUBSCRIBE, ExecutorSubscribeAck, HelloRequest, JOB_CANCEL, JOB_RUN,
+    EXECUTOR_HELLO, EXECUTOR_SUBSCRIBE, ExecutorSubscribeAck, HOST_CLOSE, HOST_INPUT, HOST_OPEN,
+    HOST_OPENED, HelloRequest, HostClose, HostInput, HostOpen, HostOpened, JOB_CANCEL, JOB_RUN,
     JobCancel, JobRun,
 };
 use serde_json::Value;
@@ -18,6 +19,9 @@ use tokio::sync::mpsc;
 use crate::credential::{
     NO_SIGN_IN, persist_origin_credential, read_credential_token, read_origin_credential,
 };
+use base64::Engine as _;
+
+use crate::hosted::HostedSessions;
 use crate::shell::capability;
 
 use super::connect::dial_door;
@@ -66,6 +70,7 @@ pub(super) async fn dial_once(
     data_dir: &Path,
     registry: &JobRegistry,
     jobs_tx: &mpsc::Sender<Vec<String>>,
+    hosted: &Arc<HostedSessions>,
 ) -> Result<(), DialFailure> {
     // The credential fails before any byte leaves.
     let token = read_credential_token(data_dir)
@@ -81,7 +86,7 @@ pub(super) async fn dial_once(
         protocol_min: PROTOCOL_MIN,
         protocol_max: PROTOCOL_MAX,
         executor_version: env!("CARGO_PKG_VERSION").to_owned(),
-        capabilities: vec!["cancel".to_owned()],
+        capabilities: vec!["cancel".to_owned(), "hosted".to_owned()],
         shell: capability().shell.dialect.to_owned(),
         sandbox: capability().boundary.wire_word().to_owned(),
     };
@@ -145,6 +150,10 @@ pub(super) async fn dial_once(
     .with(
         "originPlatform",
         format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH),
+    )
+    .with(
+        "hostedServers",
+        serde_json::to_value(hosted.infos()).unwrap_or(serde_json::Value::Null),
     );
     subscribe.version = chosen_version;
     if let Some(credential) = read_origin_credential(data_dir, &origin) {
@@ -234,6 +243,60 @@ pub(super) async fn dial_once(
                     .await;
                 });
             }
+            HOST_OPEN => {
+                let Ok(open) = serde_json::from_value::<HostOpen>(Value::Object(request.payload))
+                else {
+                    continue;
+                };
+                let hosted = Arc::clone(hosted);
+                let out_tx = out_tx.clone();
+                tokio::spawn(async move {
+                    let (ok, error, boundary) = match hosted.open(&open, &out_tx, chosen_version) {
+                        Ok(boundary) => (true, None, Some(boundary)),
+                        Err(error) => (false, Some(error), None),
+                    };
+                    let opened = HostOpened {
+                        session_id: open.session_id.clone(),
+                        ok,
+                        error,
+                        boundary,
+                    };
+                    if let Some(frame) = crate::hosted::host_frame(
+                        HOST_OPENED,
+                        &opened,
+                        chosen_version,
+                        &open.session_id,
+                    ) {
+                        let _ = out_tx.send(frame).await;
+                    }
+                });
+            }
+            HOST_INPUT => {
+                let Ok(input) = serde_json::from_value::<HostInput>(Value::Object(request.payload))
+                else {
+                    continue;
+                };
+                match base64::engine::general_purpose::STANDARD.decode(&input.data_base64) {
+                    Ok(bytes) => {
+                        if let Err(error) = hosted.input(&input.session_id, bytes) {
+                            eprintln!("openbutler-executor: hosted input dropped: {error}");
+                        }
+                    }
+                    Err(_error) => {
+                        eprintln!(
+                            "openbutler-executor: hosted input for session {} was not base64; dropped",
+                            input.session_id
+                        );
+                    }
+                }
+            }
+            HOST_CLOSE => {
+                let Ok(close) = serde_json::from_value::<HostClose>(Value::Object(request.payload))
+                else {
+                    continue;
+                };
+                hosted.close(&close.session_id);
+            }
             JOB_CANCEL => {
                 // The job id travels in the typed payload; a cancel
                 // for an unknown or finished job changes nothing.
@@ -254,6 +317,10 @@ pub(super) async fn dial_once(
             _ => {}
         }
     }
+    // Hosted processes do not outlive the connection that opened
+    // them: the daemon side closes its sessions on disconnect, and
+    // the executor side ends every process with the pump.
+    hosted.close_all();
     // The jobs outlive this connection (they keep running in their
     // spawned tasks): persist the registry's real snapshot, never an
     // empty list — update reads this file to learn whether the serve

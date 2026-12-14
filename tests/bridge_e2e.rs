@@ -255,6 +255,167 @@ async fn the_real_serve_runs_a_command_end_to_end() {
     let _ = std::fs::remove_dir_all(&workspace);
 }
 
+/// The hosted relay end to end: definitions written on this
+/// machine are reported at subscribe, `host.open` spawns the
+/// defined server, `host.input` bytes reach its stdin, and its
+/// stdout comes back as `host.data` — the executor never parses
+/// either direction.
+#[tokio::test]
+async fn a_hosted_server_relays_bytes_end_to_end() {
+    use base64::Engine as _;
+    use openbutler_protocol::job::{
+        HOST_CLOSE, HOST_CLOSED, HOST_DATA, HOST_INPUT, HOST_OPEN, HOST_OPENED, HostClose,
+        HostInput, HostOpen,
+    };
+
+    let dir = temp_data_dir("hosted");
+    write_credential(&dir);
+    let workspace = temp_data_dir("hosted-ws");
+    // The fixture script lives inside the workspace: under MXC the
+    // only granted reads are the workspace, scratch and the
+    // program's own directory, so a script in the repo tree would
+    // fail to load on a sandboxed machine.
+    let fixture_source = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures")
+        .join("hosted-echo.mjs");
+    let fixture = workspace.join("hosted-echo.mjs");
+    std::fs::copy(&fixture_source, &fixture).expect("fixture copy");
+    let fixture = fixture.display().to_string().replace('\\', "/");
+    std::fs::write(
+        dir.join("mcp.yaml"),
+        format!("echo:\n  transport: stdio\n  command: node\n  args:\n    - \"{fixture}\"\n"),
+    )
+    .expect("definitions");
+    let endpoint = openbutler_protocol::endpoint::endpoint_for(&dir);
+    let server = bind_pipe(&endpoint.socket_name());
+    let mut serve = spawn_serve(&dir);
+    let (mut reader, mut writer) = accept(server).await;
+
+    let hello = parse(&read_frame(&mut reader).await.expect("hello frame"));
+    assert_eq!(hello.action, "executor.hello");
+    assert!(
+        hello.payload["capabilities"]
+            .as_array()
+            .is_some_and(|caps| caps.iter().any(|cap| cap == "hosted")),
+        "the hosted capability is declared: {}",
+        hello.payload["capabilities"]
+    );
+    send(
+        &mut writer,
+        &response(
+            &hello.id,
+            true,
+            json!({ "chosenVersion": EXECUTOR_PROTOCOL_VERSION }),
+        ),
+    )
+    .await;
+    let auth = parse(&read_frame(&mut reader).await.expect("auth frame"));
+    send(
+        &mut writer,
+        &response(&auth.id, true, json!({ "authenticated": true })),
+    )
+    .await;
+    let subscribe = parse(&read_frame(&mut reader).await.expect("subscribe frame"));
+    assert_eq!(
+        subscribe.payload["hostedServers"],
+        json!([{ "id": "echo", "transport": "stdio" }]),
+        "definitions are reported at subscribe"
+    );
+    send(
+        &mut writer,
+        &response(&subscribe.id, true, json!({ "subscribed": true })),
+    )
+    .await;
+
+    let send_frame = |action: &str, payload: serde_json::Value| {
+        let mut frame = DaemonRequest::new("s1", action);
+        frame.version = EXECUTOR_PROTOCOL_VERSION;
+        frame.payload = payload.as_object().expect("payload object").clone();
+        let mut bytes = serde_json::to_vec(&frame).expect("frame encodes");
+        bytes.push(b'\n');
+        bytes
+    };
+
+    send(
+        &mut writer,
+        &send_frame(
+            HOST_OPEN,
+            serde_json::to_value(HostOpen {
+                session_id: "s1".to_owned(),
+                server_id: "echo".to_owned(),
+                workspace_root: workspace.display().to_string(),
+            })
+            .expect("open value"),
+        ),
+    )
+    .await;
+
+    let mut opened_ok = false;
+    let mut echoed = String::new();
+    let closed: bool;
+    loop {
+        let frame = tokio::time::timeout(Duration::from_secs(10), read_frame(&mut reader))
+            .await
+            .expect("frame before deadline")
+            .expect("frame present");
+        let request = parse(&frame);
+        assert_eq!(request.version, EXECUTOR_PROTOCOL_VERSION);
+        match request.action.as_str() {
+            HOST_OPENED => {
+                assert_eq!(request.payload["sessionId"], "s1");
+                opened_ok = request.payload["ok"].as_bool() == Some(true);
+                assert!(opened_ok, "opened: {:?}", request.payload);
+                let input = HostInput {
+                    session_id: "s1".to_owned(),
+                    data_base64: base64::engine::general_purpose::STANDARD.encode("{\"ping\":1}\n"),
+                };
+                send(
+                    &mut writer,
+                    &send_frame(
+                        HOST_INPUT,
+                        serde_json::to_value(&input).expect("input value"),
+                    ),
+                )
+                .await;
+            }
+            HOST_DATA => {
+                let decoded = base64::engine::general_purpose::STANDARD
+                    .decode(request.payload["dataBase64"].as_str().expect("dataBase64"))
+                    .expect("bytes");
+                echoed.push_str(&String::from_utf8_lossy(&decoded));
+                if echoed.contains("ping") {
+                    send(
+                        &mut writer,
+                        &send_frame(
+                            HOST_CLOSE,
+                            serde_json::to_value(HostClose {
+                                session_id: "s1".to_owned(),
+                            })
+                            .expect("close value"),
+                        ),
+                    )
+                    .await;
+                }
+            }
+            HOST_CLOSED => {
+                assert_eq!(request.payload["sessionId"], "s1");
+                closed = true;
+                break;
+            }
+            other => panic!("unexpected frame {other}"),
+        }
+    }
+
+    let _ = serve.kill();
+    assert!(opened_ok, "the hosted server opened");
+    assert!(echoed.contains("ping"), "relayed reply: {echoed}");
+    assert!(closed, "close answered host.closed");
+    let _ = serve.wait();
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&workspace);
+}
+
 #[test]
 fn binary_reports_its_own_name_and_version() {
     let out = Command::new(env!("CARGO_BIN_EXE_openbutler-executor"))
