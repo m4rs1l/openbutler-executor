@@ -126,14 +126,6 @@ async fn run_spawn(
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
     apply_child_env(&mut command, scratch);
-    #[cfg(target_os = "linux")]
-    if boundary == NativeSandbox::Bwrap {
-        // Inside the sandbox the host scratch path does not exist;
-        // the temp roots point at the scratch mount instead.
-        command.env("TMPDIR", "/scratch");
-        command.env("TEMP", "/scratch");
-        command.env("TMP", "/scratch");
-    }
     #[cfg(unix)]
     {
         command.process_group(0);

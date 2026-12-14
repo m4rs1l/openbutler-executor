@@ -253,12 +253,6 @@ fn spawn_plain(
         .stderr(std::process::Stdio::inherit())
         .kill_on_drop(true);
     apply_hosted_env(&mut command, definition, scratch);
-    #[cfg(target_os = "linux")]
-    if boundary == NativeSandbox::Bwrap {
-        command.env("TMPDIR", "/scratch");
-        command.env("TEMP", "/scratch");
-        command.env("TMP", "/scratch");
-    }
     #[cfg(unix)]
     {
         command.process_group(0);

@@ -30,11 +30,15 @@ pub(super) fn bwrap_operational() -> bool {
         .unwrap_or(false)
 }
 
-/// The bwrap argv for one run: granted roots bind (the workspace
-/// read-write, scratch read-write), system trees read-only, the
-/// rest simply does not exist inside; namespaces unshared (network
-/// off), the child dies with its parent. `cwd` maps under the
-/// workspace or scratch mount.
+/// The bwrap argv for one run: granted roots bind at their host
+/// paths (the same shape MXC grants and Seatbelt allows — the
+/// daemon's translated commands carry absolute host paths, and a
+/// remapped mount such as `/workspace` made every one of them miss
+/// inside), system trees read-only, the rest simply does not exist
+/// inside; namespaces unshared (network off), the child dies with
+/// its parent. `cwd` stays its host path when it sits under a
+/// granted root; anything else (already refused by the scope gate)
+/// falls back to the workspace root.
 #[cfg(target_os = "linux")]
 pub fn bwrap_shell_argv(
     program: &str,
@@ -43,18 +47,13 @@ pub fn bwrap_shell_argv(
     workspace_root: &Path,
     scratch_root: &Path,
 ) -> Vec<String> {
-    fn map_inside(cwd: &Path, root: &Path, mount: &str) -> Option<String> {
-        let relative = cwd.strip_prefix(root).ok()?;
-        let mut mapped = mount.to_owned();
-        for component in relative.components() {
-            mapped.push('/');
-            mapped.push_str(&component.as_os_str().to_string_lossy());
-        }
-        Some(mapped)
-    }
-    let sandbox_cwd = map_inside(cwd, workspace_root, "/workspace")
-        .or_else(|| map_inside(cwd, scratch_root, "/scratch"))
-        .unwrap_or_else(|| "/workspace".to_owned());
+    let sandbox_cwd = if cwd.starts_with(workspace_root) || cwd.starts_with(scratch_root) {
+        cwd.to_string_lossy().into_owned()
+    } else {
+        workspace_root.to_string_lossy().into_owned()
+    };
+    let workspace_text = workspace_root.to_string_lossy();
+    let scratch_text = scratch_root.to_string_lossy();
     let mut argv: Vec<String> = [
         "--ro-bind",
         "/usr",
@@ -81,11 +80,11 @@ pub fn bwrap_shell_argv(
         "--tmpfs",
         "/tmp",
         "--bind-try",
-        &workspace_root.to_string_lossy(),
-        "/workspace",
+        &workspace_text,
+        &workspace_text,
         "--bind-try",
-        &scratch_root.to_string_lossy(),
-        "/scratch",
+        &scratch_text,
+        &scratch_text,
         "--chdir",
         &sandbox_cwd,
         "--unshare-all",
