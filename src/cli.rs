@@ -1,9 +1,10 @@
 //! The binary's entrypoint: the default mode serves (dial, pump,
 //! run commands until the door closes); `--status` and
 //! `--shutdown` answer the lifecycle verbs clients relay;
-//! `--enable`/`--disable` manage the sign-in entry; `--update`
-//! runs the checksum-verified self-update; `--version` names the
-//! program for install-time probes. The data directory comes from
+//! `--enable`/`--disable` manage the sign-in entry; `--version`
+//! names the program for install-time probes. This binary never
+//! updates itself: product updates replace it as one set through
+//! the daemon's apply helper. The data directory comes from
 //! `OPENBUTLER_DATA_DIR`, which clients set on the child. Exit
 //! classes: 0 ok, 2 status-not-running, 1 failure.
 
@@ -47,7 +48,6 @@ fn entry_main_with_dir(args: Vec<String>, data_dir: std::path::PathBuf) -> i32 {
             "--shutdown" => mode = "shutdown",
             "--enable" => mode = "enable",
             "--disable" => mode = "disable",
-            "--update" => mode = "update",
             "--version" => {
                 println!("{name} {}", env!("CARGO_PKG_VERSION"));
                 return 0;
@@ -114,22 +114,6 @@ fn entry_main_with_dir(args: Vec<String>, data_dir: std::path::PathBuf) -> i32 {
                     0
                 }
                 Err(message) => {
-                    eprintln!("{name}: {message}");
-                    1
-                }
-            }
-        }
-        "update" => {
-            let Ok(exe) = std::env::current_exe() else {
-                eprintln!("{name}: could not locate its own executable");
-                return 1;
-            };
-            match block_on(crate::update::update(&data_dir, &exe)) {
-                Ok(Ok(sentence)) => {
-                    println!("{sentence}");
-                    0
-                }
-                Ok(Err(message)) | Err(message) => {
                     eprintln!("{name}: {message}");
                     1
                 }

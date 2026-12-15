@@ -12,9 +12,11 @@
 //! live entirely on the daemon side.
 //!
 //! Lifecycle verbs (`--status`, `--shutdown`, `--enable`,
-//! `--disable`, `--update`, `--version`) are process management for
-//! client installers, which provision this binary into the shared
-//! bin directory at install time and drive it from there.
+//! `--disable`, `--version`) are process management for client
+//! installers, which provision this binary into the shared bin
+//! directory at install time and drive it from there. Updates arrive
+//! only as part of the whole product set, swapped by the daemon's
+//! apply helper; this binary carries no updater.
 
 pub mod cli;
 pub(crate) mod connection;
@@ -25,7 +27,6 @@ pub mod platform;
 pub(crate) mod runner;
 pub(crate) mod sandbox;
 pub(crate) mod shell;
-pub(crate) mod update;
 
 /// The platform adapters under their historical flat names:
 /// external callers (installers, the bridge test) keep resolving

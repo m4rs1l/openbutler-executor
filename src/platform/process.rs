@@ -3,15 +3,6 @@
 //! data, not proof, so a leftover or an OS-reused pid must
 //! never read as a running serve.
 
-pub(crate) fn pid_alive(pid: u64) -> bool {
-    let Ok(mut system) = sysinfo::System::new() else {
-        return false;
-    };
-    let target = sysinfo::Pid::from_u32(pid as u32);
-    system.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[target]), true);
-    system.process(target).is_some()
-}
-
 /// Whether `pid` is alive AND really this binary — the pid file is
 /// data, not proof: a crashed run's leftover and a pid the OS reused
 /// for another process both read as false. Identity by executable
@@ -62,13 +53,6 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
-
-    #[test]
-    fn alive_pid_is_alive_and_dead_pid_is_not() {
-        let me = u64::from(std::process::id());
-        assert!(pid_alive(me), "this process lives");
-        assert!(!pid_alive(999_999_999), "no such process");
-    }
 
     #[test]
     fn this_test_process_is_not_the_executor() {

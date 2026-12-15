@@ -24,7 +24,6 @@ expect_used = "deny"
 
 [dependencies]
 openbutler-protocol = { git = "https://github.com/m4rs1l/openbutler-protocol", rev = "ec29ca701a846a44ffe4304388f5338e85ebde45", version = "0.1.3" }
-openbutler-update = { git = "https://github.com/m4rs1l/openbutler-protocol", rev = "ec29ca701a846a44ffe4304388f5338e85ebde45", version = "0.1.0" }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 serde-saphyr = "2.1.1"
@@ -45,13 +44,10 @@ sysinfo = "0.40.4"
 fs2 = "0.4.3"
 base64 = "0.23.1"
 sha2 = "0.10"
-reqwest = { version = "0.13.5", default-features = false, features = ["native-tls-vendored"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 tokio-rustls = "0.26"
 webpki-roots = "0.26"
 rustls-pemfile = "2.2"
-tar = "0.4.46"
-flate2 = "1.1.11"
 codepage = "0.1.3"
 encoding_rs = "0.8"
 

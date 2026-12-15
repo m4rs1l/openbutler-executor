@@ -26,9 +26,11 @@ openbutler-executor --status   # report whether the serve is running
 openbutler-executor --shutdown # stop the serve
 openbutler-executor --enable   # register start-at-sign-in
 openbutler-executor --disable  # stop and unregister
-openbutler-executor --update   # checksum-verified self-update, idle jobs only
 openbutler-executor --version  # name and version, for install-time probes
 ```
+
+This binary never updates itself. Product updates (`openbutler update`)
+replace it together with the daemon and CLI as one verified set.
 
 The serve registers its own sign-in entry on first start under the
 standard layout. The data directory comes from `OPENBUTLER_DATA_DIR`
