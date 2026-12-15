@@ -4,6 +4,8 @@
 use std::path::Path;
 use std::time::Duration;
 
+pub(super) use openbutler_update::{make_executable, restore_binary, swap_binary};
+
 /// The started binary must report the expected version before the
 /// update counts as applied.
 pub(super) fn version_probe(exe: &Path, expected_version: &str) -> Result<(), String> {
@@ -82,40 +84,5 @@ pub(super) fn wait_running(data_dir: &Path) -> Result<(), String> {
             return Err("the executor did not come up".to_owned());
         }
         std::thread::sleep(Duration::from_millis(50));
-    }
-}
-
-/// Moves `staged` into place at `exe`, keeping the previous binary
-/// beside it as `.old` and returning that backup path. The rename
-/// works even while the old binary runs (Windows locks the running
-/// image against overwrite, not against rename-away).
-pub(super) fn swap_binary(exe: &Path, staged: &Path) -> Result<std::path::PathBuf, String> {
-    let backup = exe.with_extension("old");
-    let _ = std::fs::remove_file(&backup);
-    std::fs::rename(exe, &backup)
-        .map_err(|error| format!("could not set the old binary aside: {error}"))?;
-    if let Err(error) = std::fs::rename(staged, exe) {
-        let _ = std::fs::rename(&backup, exe);
-        return Err(format!("could not install the new binary: {error}"));
-    }
-    Ok(backup)
-}
-
-pub(super) fn restore_binary(exe: &Path, backup: &Path) {
-    let _ = std::fs::remove_file(exe);
-    let _ = std::fs::rename(backup, exe);
-}
-
-pub(super) fn make_executable(path: &Path) -> Result<(), String> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
-            .map_err(|error| error.to_string())
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-        Ok(())
     }
 }

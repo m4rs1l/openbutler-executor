@@ -23,7 +23,8 @@ unwrap_used = "deny"
 expect_used = "deny"
 
 [dependencies]
-openbutler-protocol = { git = "https://github.com/m4rs1l/openbutler-protocol", rev = "9aded81f055a065119f464c30a0882759053967e", version = "0.1.2" }
+openbutler-protocol = { git = "https://github.com/m4rs1l/openbutler-protocol", rev = "cc1b0c174ad94873f08083b7138451e5b13e2e29", version = "0.1.3" }
+openbutler-update = { git = "https://github.com/m4rs1l/openbutler-protocol", rev = "cc1b0c174ad94873f08083b7138451e5b13e2e29", version = "0.1.0" }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 serde-saphyr = "2.1.1"

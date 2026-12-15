@@ -1215,6 +1215,7 @@ dependencies = [
  "futures-util",
  "mxc-sdk",
  "openbutler-protocol",
+ "openbutler-update",
  "rcgen",
  "reqwest",
  "rustls",
@@ -1235,14 +1236,25 @@ dependencies = [
 
 [[package]]
 name = "openbutler-protocol"
-version = "0.1.2"
-source = "git+https://github.com/m4rs1l/openbutler-protocol?rev=9aded81f055a065119f464c30a0882759053967e#9aded81f055a065119f464c30a0882759053967e"
+version = "0.1.3"
+source = "git+https://github.com/m4rs1l/openbutler-protocol?rev=cc1b0c174ad94873f08083b7138451e5b13e2e29#cc1b0c174ad94873f08083b7138451e5b13e2e29"
 dependencies = [
  "schemars",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "thiserror",
+]
+
+[[package]]
+name = "openbutler-update"
+version = "0.1.0"
+source = "git+https://github.com/m4rs1l/openbutler-protocol?rev=cc1b0c174ad94873f08083b7138451e5b13e2e29#cc1b0c174ad94873f08083b7138451e5b13e2e29"
+dependencies = [
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
 ]
 
 [[package]]

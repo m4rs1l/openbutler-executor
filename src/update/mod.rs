@@ -9,7 +9,7 @@
 
 use std::path::Path;
 
-use download::{RELEASES_DOWNLOAD, fetch_verified, latest_tag, platform_asset};
+use download::{RELEASES_DOWNLOAD, fetch_verified, http_client, latest_tag, platform_asset};
 use install::{
     extract_executor, make_executable, restore_binary, spawn_serve, swap_binary, version_probe,
     wait_running,
@@ -28,7 +28,7 @@ pub async fn update(data_dir: &Path, exe: &Path) -> Result<String, String> {
             .unwrap_or_else(|_| "test".to_owned());
         return update_from(data_dir, exe, &base, &platform_asset(&tag), &tag).await;
     }
-    let client = reqwest::Client::new();
+    let client = http_client()?;
     let tag = latest_tag(&client).await?;
     let bare = tag.strip_prefix('v').unwrap_or(&tag).to_owned();
     let base = format!("{RELEASES_DOWNLOAD}/{tag}");
@@ -60,7 +60,7 @@ pub async fn update_from(
                 .to_owned(),
         );
     }
-    let client = reqwest::Client::new();
+    let client = http_client()?;
     let bytes = fetch_verified(&client, base_url, asset_name).await?;
     let staged = exe.with_extension("new");
     extract_executor(&bytes, &staged)?;
@@ -77,6 +77,7 @@ pub async fn update_from(
         crate::lifecycle::shutdown(data_dir)?;
     }
     let backup = swap_binary(exe, &staged)?;
+    let _ = std::fs::remove_file(&staged);
     // The version probe runs either way: a replacement that cannot
     // even report itself rolls back before anyone relies on it.
     let verified = version_probe(exe, expected_version).and_then(|()| {
@@ -96,7 +97,7 @@ pub async fn update_from(
             backup.display()
         )),
         Err(_) => {
-            restore_binary(exe, &backup);
+            let _ = restore_binary(exe, &backup);
             if was_running {
                 let _ = spawn_serve(exe, data_dir);
             }
