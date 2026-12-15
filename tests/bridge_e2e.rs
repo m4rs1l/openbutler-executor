@@ -272,8 +272,8 @@ async fn the_real_serve_runs_a_command_end_to_end() {
 async fn a_hosted_server_relays_bytes_end_to_end() {
     use base64::Engine as _;
     use openbutler_protocol::job::{
-        HOST_CLOSE, HOST_CLOSED, HOST_DATA, HOST_INPUT, HOST_OPEN, HOST_OPENED, HostClose,
-        HostInput, HostOpen,
+        EXECUTOR_HOSTED_CHANGED, HOST_CLOSE, HOST_CLOSED, HOST_DATA, HOST_INPUT, HOST_OPEN,
+        HOST_OPENED, HostClose, HostInput, HostOpen,
     };
 
     let dir = temp_data_dir("hosted");
@@ -343,6 +343,30 @@ async fn a_hosted_server_relays_bytes_end_to_end() {
         &response(&subscribe.id, true, json!({ "subscribed": true })),
     )
     .await;
+
+    // A definition written while the serve runs is reported in
+    // place: the pump tick notices the file stamp change and sends
+    // the refreshed list without any restart.
+    std::fs::write(
+        dir.join("mcp.yaml"),
+        format!(
+            "echo:\n  transport: stdio\n  command: node\n  args:\n    - \"{fixture}\"\nextra:\n  transport: stdio\n  command: node\n  args:\n    - \"{fixture}\"\n"
+        ),
+    )
+    .expect("definitions rewrite");
+    let changed = parse(
+        &tokio::time::timeout(Duration::from_secs(10), read_frame(&mut reader))
+            .await
+            .expect("hosted-changed before deadline")
+            .expect("frame present"),
+    );
+    assert_eq!(changed.action, EXECUTOR_HOSTED_CHANGED);
+    assert_eq!(
+        changed.payload["hostedServers"].as_array().map(Vec::len),
+        Some(2),
+        "the refreshed list rides the frame: {}",
+        changed.payload["hostedServers"]
+    );
 
     let send_frame = |action: &str, payload: serde_json::Value| {
         let mut frame = DaemonRequest::new("s1", action);

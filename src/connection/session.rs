@@ -6,12 +6,13 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use openbutler_protocol::envelope::{DaemonRequest, DaemonResponse};
 use openbutler_protocol::job::{
-    EXECUTOR_HELLO, EXECUTOR_SUBSCRIBE, ExecutorSubscribeAck, HOST_CLOSE, HOST_INPUT, HOST_OPEN,
-    HOST_OPENED, HelloRequest, HostClose, HostInput, HostOpen, HostOpened, JOB_CANCEL, JOB_RUN,
-    JobCancel, JobRun,
+    EXECUTOR_HELLO, EXECUTOR_HOSTED_CHANGED, EXECUTOR_SUBSCRIBE, ExecutorSubscribeAck, HOST_CLOSE,
+    HOST_INPUT, HOST_OPEN, HOST_OPENED, HelloRequest, HostClose, HostInput, HostOpen, HostOpened,
+    JOB_CANCEL, JOB_RUN, JobCancel, JobRun,
 };
 use serde_json::Value;
 use tokio::sync::mpsc;
@@ -32,6 +33,14 @@ fn wire_frame(request: &DaemonRequest) -> Vec<u8> {
     let mut bytes = serde_json::to_vec(request).unwrap_or_default();
     bytes.push(b'\n');
     bytes
+}
+
+/// (modified-at, length) of the hosted definitions file, or `None`
+/// when it does not exist: the pump tick's change signal.
+fn definitions_stamp(data_dir: &Path) -> Option<(std::time::SystemTime, u64)> {
+    let metadata =
+        std::fs::metadata(crate::hosted::definitions::definitions_path(data_dir)).ok()?;
+    Some((metadata.modified().ok()?, metadata.len()))
 }
 
 /// Why one dial attempt ended: transient unreachability retries
@@ -141,6 +150,11 @@ pub(super) async fn dial_once(
     // Subscribe this machine's origin. The per-origin credential
     // minted at first enrollment travels on every later claim.
     let origin = crate::paths::machine_id(data_dir);
+    // Stamp before the reload below: a write landing between the
+    // two is then either reported at subscribe or noticed by the
+    // pump tick — never silently missed.
+    let mut last_stamp = definitions_stamp(data_dir);
+    let initial_hosted = hosted.reload(data_dir);
     let mut subscribe = DaemonRequest::new(
         uuid::Uuid::new_v4().simple().to_string(),
         EXECUTOR_SUBSCRIBE,
@@ -153,7 +167,7 @@ pub(super) async fn dial_once(
     )
     .with(
         "hostedServers",
-        serde_json::to_value(hosted.reload(data_dir)).unwrap_or(serde_json::Value::Null),
+        serde_json::to_value(&initial_hosted).unwrap_or(serde_json::Value::Null),
     );
     subscribe.version = chosen_version;
     if let Some(credential) = read_origin_credential(data_dir, &origin) {
@@ -197,9 +211,39 @@ pub(super) async fn dial_once(
         }
     });
     // The registry is shared across redials (see dial_and_subscribe).
+    // A one-second tick watches the definitions file: the CLI writer
+    // runs as a separate short-lived process, so a definition added
+    // while this serve runs reaches the daemon only when the file
+    // stamp changes and the refreshed list is reported in place.
+    let mut tick = tokio::time::interval(Duration::from_secs(1));
+    tick.tick().await;
+    let mut last_sent = serde_json::to_value(&initial_hosted).unwrap_or(serde_json::Value::Null);
     loop {
-        let Some(bytes) = reader.recv_frame().await else {
-            break;
+        let bytes = tokio::select! {
+            maybe = reader.recv_frame() => {
+                let Some(bytes) = maybe else { break };
+                bytes
+            }
+            _ = tick.tick() => {
+                let stamp = definitions_stamp(data_dir);
+                if stamp != last_stamp {
+                    last_stamp = stamp;
+                    let infos = hosted.reload(data_dir);
+                    let value =
+                        serde_json::to_value(&infos).unwrap_or(serde_json::Value::Null);
+                    if value != last_sent {
+                        last_sent = value.clone();
+                        let mut frame = DaemonRequest::new(
+                            uuid::Uuid::new_v4().simple().to_string(),
+                            EXECUTOR_HOSTED_CHANGED,
+                        )
+                        .with("hostedServers", value);
+                        frame.version = chosen_version;
+                        let _ = out_tx.send(wire_frame(&frame)).await;
+                    }
+                }
+                continue;
+            }
         };
         let Ok(request) = serde_json::from_slice::<DaemonRequest>(&bytes) else {
             continue;
