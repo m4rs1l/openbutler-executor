@@ -20,7 +20,8 @@ use super::output::ChildOutput;
 /// timeout in one shot; the captured output then travels as the
 /// same chunks a streamed run would send. Network and UI stay
 /// omitted (denied by default); the workspace and scratch trees
-/// are the only granted writes.
+/// are the only granted writes — in read-only mode the workspace
+/// is a read-only grant instead and only scratch stays writable.
 #[cfg(windows)]
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn run_mxc(
@@ -32,6 +33,8 @@ pub(super) async fn run_mxc(
     timeout: Duration,
     stop: &Arc<AtomicBool>,
     version: u32,
+    read_only: bool,
+    boundary_word: &str,
 ) -> JobResult {
     use mxc_sdk::v1::policy::{FilesystemPolicy, UiPolicy};
     use mxc_sdk::v1::{ContainerRequest, SpawnOptions, spawn};
@@ -54,16 +57,28 @@ pub(super) async fn run_mxc(
                     &job.job_id,
                     "MXC: the command contains a double quote, which the MXC command-line shape cannot carry without altering it; the run was refused rather than changed."
                         .to_owned(),
-                    "mxc",
+                    boundary_word,
                 );
             }
         }
     };
     let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_owned());
     let mut request = ContainerRequest::new(cmdline);
+    let system32 = format!("{system_root}\\System32");
+    let (readwrite_paths, readonly_paths) = if read_only {
+        (
+            vec![scratch.display().to_string()],
+            vec![root.display().to_string(), system32],
+        )
+    } else {
+        (
+            vec![root.display().to_string(), scratch.display().to_string()],
+            vec![system32],
+        )
+    };
     request.filesystem = Some(FilesystemPolicy {
-        readwrite_paths: vec![root.display().to_string(), scratch.display().to_string()],
-        readonly_paths: vec![format!("{system_root}\\System32")],
+        readwrite_paths,
+        readonly_paths,
         denied_paths: Vec::new(),
         clear_policy_on_exit: None,
     });
@@ -99,7 +114,7 @@ pub(super) async fn run_mxc(
     let mut process = match spawn(request, SpawnOptions { telemetry: None }) {
         Ok(process) => process,
         Err(error) => {
-            return failed_result(&job.job_id, format!("MXC: {error}"), "mxc");
+            return failed_result(&job.job_id, format!("MXC: {error}"), boundary_word);
         }
     };
     // Bounded channel + blocking readers + one forwarder task: the
@@ -203,6 +218,6 @@ pub(super) async fn run_mxc(
             exit_code
         },
         error,
-        boundary: Some("mxc".to_owned()),
+        boundary: Some(boundary_word.to_owned()),
     }
 }

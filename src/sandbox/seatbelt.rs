@@ -19,6 +19,17 @@ pub(super) fn seatbelt_operational() -> bool {
 /// network. SBPL strings escape backslash, quote and control
 /// characters so a path cannot inject rules (last-match-wins).
 pub fn seatbelt_profile(workspace_root: &Path, scratch_root: &Path) -> String {
+    seatbelt_profile_mode(workspace_root, scratch_root, false)
+}
+
+/// The read-only Seatbelt profile for one run: the workspace
+/// grants reads only, so every write outside the scratch tree is
+/// denied by the profile itself while reads keep working.
+pub fn seatbelt_profile_readonly(workspace_root: &Path, scratch_root: &Path) -> String {
+    seatbelt_profile_mode(workspace_root, scratch_root, true)
+}
+
+fn seatbelt_profile_mode(workspace_root: &Path, scratch_root: &Path, read_only: bool) -> String {
     let quote = |path: &Path| {
         // Seatbelt matches rules against resolved vnode paths: a
         // symlinked spelling (/var/..., /tmp/...) in the rule would
@@ -33,6 +44,17 @@ pub fn seatbelt_profile(workspace_root: &Path, scratch_root: &Path) -> String {
             .replace('\n', "\\n")
             .replace('\r', "\\r")
             .replace('\t', "\\t")
+    };
+    let workspace_rule = if read_only {
+        format!(
+            "(allow file-read*\n (subpath \"{}\"))",
+            quote(workspace_root)
+        )
+    } else {
+        format!(
+            "(allow file-read* file-write*\n (subpath \"{}\"))",
+            quote(workspace_root)
+        )
     };
     format!(
         r#"(version 1)
@@ -66,12 +88,10 @@ pub fn seatbelt_profile(workspace_root: &Path, scratch_root: &Path) -> String {
  (literal "/dev/zero")
  (literal "/dev/random")
  (literal "/dev/urandom"))
-(allow file-read* file-write*
- (subpath "{workspace}"))
+{workspace_rule}
 (allow file-read* file-write*
  (subpath "{scratch}"))
 "#,
-        workspace = quote(workspace_root),
         scratch = quote(scratch_root),
     )
 }

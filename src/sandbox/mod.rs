@@ -15,11 +15,11 @@ pub(crate) mod mxc;
 pub(crate) mod seatbelt;
 
 #[cfg(target_os = "linux")]
-pub(crate) use bwrap::bwrap_shell_argv;
+pub(crate) use bwrap::{bwrap_shell_argv, bwrap_shell_argv_readonly};
 #[cfg(windows)]
 pub(crate) use mxc::mxc_window_commandline;
 #[cfg(target_os = "macos")]
-pub(crate) use seatbelt::{seatbelt_profile, seatbelt_shell_argv};
+pub(crate) use seatbelt::{seatbelt_profile, seatbelt_profile_readonly, seatbelt_shell_argv};
 
 /// The boundary backend this machine actually has.
 // `Bwrap`/`Seatbelt` are constructed only by the Linux/macOS

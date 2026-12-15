@@ -47,6 +47,33 @@ pub fn bwrap_shell_argv(
     workspace_root: &Path,
     scratch_root: &Path,
 ) -> Vec<String> {
+    bwrap_argv_mode(program, args, cwd, workspace_root, scratch_root, false)
+}
+
+/// The read-only bwrap argv for one run: the workspace binds
+/// read-only and only the scratch tree stays writable, so a
+/// write inside the workspace is refused by the mount itself
+/// while reads and scratch writes keep working.
+#[cfg(target_os = "linux")]
+pub fn bwrap_shell_argv_readonly(
+    program: &str,
+    args: &[String],
+    cwd: &Path,
+    workspace_root: &Path,
+    scratch_root: &Path,
+) -> Vec<String> {
+    bwrap_argv_mode(program, args, cwd, workspace_root, scratch_root, true)
+}
+
+#[cfg(target_os = "linux")]
+fn bwrap_argv_mode(
+    program: &str,
+    args: &[String],
+    cwd: &Path,
+    workspace_root: &Path,
+    scratch_root: &Path,
+    read_only: bool,
+) -> Vec<String> {
     let sandbox_cwd = if cwd.starts_with(workspace_root) || cwd.starts_with(scratch_root) {
         cwd.to_string_lossy().into_owned()
     } else {
@@ -54,6 +81,7 @@ pub fn bwrap_shell_argv(
     };
     let workspace_text = workspace_root.to_string_lossy();
     let scratch_text = scratch_root.to_string_lossy();
+    let workspace_flag = if read_only { "--ro-bind" } else { "--bind-try" };
     let mut argv: Vec<String> = [
         "--ro-bind",
         "/usr",
@@ -79,7 +107,7 @@ pub fn bwrap_shell_argv(
         "/dev",
         "--tmpfs",
         "/tmp",
-        "--bind-try",
+        workspace_flag,
         &workspace_text,
         &workspace_text,
         "--bind-try",

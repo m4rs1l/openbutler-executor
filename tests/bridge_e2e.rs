@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use openbutler_protocol::envelope::DaemonRequest;
 use openbutler_protocol::job::{
-    EXECUTOR_PROTOCOL_VERSION, JOB_OUTPUT, JOB_RESULT, JOB_RUN, JobRun,
+    EXECUTOR_PROTOCOL_VERSION, JOB_OUTPUT, JOB_RESULT, JOB_RUN, JobRun, JobSandbox,
 };
 use serde_json::json;
 
@@ -220,6 +220,7 @@ async fn the_real_serve_runs_a_command_end_to_end() {
         cwd: None,
         workspace_root: workspace.display().to_string(),
         timeout_seconds: 30,
+        sandbox: JobSandbox::Wrap,
     };
     let mut frame = DaemonRequest::new("job-bridge-1", JOB_RUN);
     frame.version = EXECUTOR_PROTOCOL_VERSION;
@@ -545,6 +546,7 @@ async fn a_typed_cancel_stops_a_running_job() {
         cwd: None,
         workspace_root: workspace.display().to_string(),
         timeout_seconds: 60,
+        sandbox: JobSandbox::Wrap,
     };
     let mut frame = DaemonRequest::new("job-cancel-1", JOB_RUN);
     frame.version = EXECUTOR_PROTOCOL_VERSION;
@@ -1007,4 +1009,233 @@ async fn a_hosted_https_server_dials_tls_and_injects_headers() {
     let _ = serve.wait();
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&workspace);
+}
+
+/// Sends one `job.run` and collects the concatenated output plus
+/// the terminal result fields. Sequential jobs on one connection.
+async fn run_one_job<R, W>(
+    reader: &mut R,
+    writer: &mut W,
+    job: &JobRun,
+) -> (String, String, Option<i64>, String, String)
+where
+    R: tokio::io::AsyncRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    let mut frame = DaemonRequest::new(&job.job_id, JOB_RUN);
+    frame.version = EXECUTOR_PROTOCOL_VERSION;
+    frame.payload = serde_json::to_value(job)
+        .expect("run value")
+        .as_object()
+        .expect("run object")
+        .clone();
+    let mut bytes = serde_json::to_vec(&frame).expect("run encodes");
+    bytes.push(b'\n');
+    send(writer, &bytes).await;
+
+    let mut output = String::new();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let next = tokio::time::timeout(Duration::from_secs(5), read_frame(reader)).await;
+        let frame = next.expect("frame before deadline").expect("frame present");
+        assert!(Instant::now() < deadline, "result frame in time");
+        let request = parse(&frame);
+        assert_eq!(request.version, EXECUTOR_PROTOCOL_VERSION);
+        if request.action == JOB_OUTPUT {
+            assert_eq!(request.payload["jobId"], job.job_id);
+            if let Some(chunk) = request.payload.get("chunk").and_then(|v| v.as_str()) {
+                output.push_str(chunk);
+            }
+        } else if request.action == JOB_RESULT {
+            assert_eq!(request.payload["jobId"], job.job_id);
+            let state = request
+                .payload
+                .get("state")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_owned();
+            let exit_code = request.payload.get("exitCode").and_then(|v| v.as_i64());
+            let boundary = request
+                .payload
+                .get("boundary")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_owned();
+            let error = request
+                .payload
+                .get("error")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_owned();
+            return (output, state, exit_code, boundary, error);
+        }
+    }
+}
+
+/// Per-job sandbox modes end to end against the real binary:
+/// plain writes outside the workspace and honestly reports
+/// `none`, wrap keeps the hello-declared confinement, and
+/// read-only denies the inside write while reads succeed — or
+/// refuses with the pinned sentence where the declared backend
+/// cannot do read-only. The hello capability pair itself never
+/// changes: it stays the process default every job overrides.
+#[tokio::test]
+async fn per_job_sandbox_modes_hold_end_to_end() {
+    const REFUSAL: &str = "Read-only sandbox is not supported by this machine's sandbox backend; the job was refused rather than run with a weaker boundary.";
+    let dir = temp_data_dir("modes");
+    write_credential(&dir);
+    let endpoint = openbutler_protocol::endpoint::endpoint_for(&dir);
+    let workspace = temp_data_dir("modes-ws");
+    let outside = temp_data_dir("modes-out");
+    let seed = workspace.join("seed.txt");
+    std::fs::write(&seed, "seed-ok").expect("seed");
+
+    let server = bind_pipe(&endpoint.socket_name());
+    let mut serve = spawn_serve(&dir);
+    let (mut reader, mut writer) = accept(server).await;
+
+    let hello = parse(&read_frame(&mut reader).await.expect("hello frame"));
+    let shell = hello.payload["shell"]
+        .as_str()
+        .expect("shell declared")
+        .to_owned();
+    let hello_sandbox = hello.payload["sandbox"]
+        .as_str()
+        .expect("sandbox declared")
+        .to_owned();
+    send(
+        &mut writer,
+        &response(
+            &hello.id,
+            true,
+            json!({ "chosenVersion": EXECUTOR_PROTOCOL_VERSION }),
+        ),
+    )
+    .await;
+    let auth = parse(&read_frame(&mut reader).await.expect("auth frame"));
+    send(
+        &mut writer,
+        &response(&auth.id, true, json!({ "authenticated": true })),
+    )
+    .await;
+    let subscribe = parse(&read_frame(&mut reader).await.expect("subscribe frame"));
+    send(
+        &mut writer,
+        &response(&subscribe.id, true, json!({ "subscribed": true })),
+    )
+    .await;
+
+    let write_cmd = |target: &Path| -> String {
+        match shell.as_str() {
+            "powershell" => format!("Set-Content -LiteralPath '{}' -Value ok", target.display()),
+            "cmd" => format!("echo ok> \"{}\"", target.display()),
+            _ => format!("printf ok > '{}'", target.display()),
+        }
+    };
+    let read_cmd = |target: &Path| -> String {
+        match shell.as_str() {
+            "powershell" => format!("Get-Content -LiteralPath '{}' -Raw", target.display()),
+            "cmd" => format!("type \"{}\"", target.display()),
+            _ => format!("cat '{}'", target.display()),
+        }
+    };
+    let job = |job_id: &str, command: String, sandbox: JobSandbox| JobRun {
+        job_id: job_id.to_owned(),
+        command,
+        cwd: None,
+        workspace_root: workspace.display().to_string(),
+        timeout_seconds: 30,
+        sandbox,
+    };
+
+    let plain_target = outside.join("plain.txt");
+    let plain = run_one_job(
+        &mut reader,
+        &mut writer,
+        &job(
+            "job-mode-plain",
+            write_cmd(&plain_target),
+            JobSandbox::Plain,
+        ),
+    )
+    .await;
+    let wrap_target = outside.join("wrap.txt");
+    let wrap = run_one_job(
+        &mut reader,
+        &mut writer,
+        &job("job-mode-wrap", write_cmd(&wrap_target), JobSandbox::Wrap),
+    )
+    .await;
+    let ro_read = run_one_job(
+        &mut reader,
+        &mut writer,
+        &job("job-mode-ro-read", read_cmd(&seed), JobSandbox::ReadOnly),
+    )
+    .await;
+    let ro_denied = workspace.join("denied.txt");
+    let ro_write = run_one_job(
+        &mut reader,
+        &mut writer,
+        &job(
+            "job-mode-ro-write",
+            write_cmd(&ro_denied),
+            JobSandbox::ReadOnly,
+        ),
+    )
+    .await;
+
+    let _ = serve.kill();
+    let _ = serve.wait();
+
+    let supported = ["mxc", "bwrap", "seatbelt"].contains(&hello_sandbox.as_str());
+    let compound = format!("{hello_sandbox}-read-only");
+
+    let (_out, state, exit_code, boundary, error) = &plain;
+    assert_eq!(boundary, "none", "plain reports no boundary: {error}");
+    assert_eq!(state, "finished", "plain run finishes: {error}");
+    assert_eq!(*exit_code, Some(0), "plain outside write exits clean");
+    assert!(
+        plain_target.is_file(),
+        "plain spawn wrote outside the workspace"
+    );
+
+    let (_out, _state, exit_code, boundary, error) = &wrap;
+    assert_eq!(
+        boundary, &hello_sandbox,
+        "wrap reports the hello-declared boundary: {error}"
+    );
+    if supported {
+        assert!(!wrap_target.exists(), "wrap refused the outside write");
+        assert_ne!(*exit_code, Some(0), "outside write must not succeed");
+    } else {
+        assert!(
+            wrap_target.is_file(),
+            "no backend exists to confine with; the honest none spawn wrote"
+        );
+    }
+
+    let (output, state, exit_code, boundary, error) = &ro_read;
+    let (_wout, wstate, wexit, wboundary, werror) = &ro_write;
+    if supported {
+        assert_eq!(state, "finished", "the read-only read runs: {error}");
+        assert_eq!(*exit_code, Some(0), "the read exits clean");
+        assert!(output.contains("seed-ok"), "output: {output}");
+        assert_eq!(boundary, &compound, "the read-only fact rides the result");
+        assert!(!ro_denied.exists(), "read-only refused the inside write");
+        assert_ne!(*wexit, Some(0), "inside write must not succeed");
+        assert_eq!(wboundary, &compound);
+        let _ = wstate;
+        let _ = werror;
+    } else {
+        assert_eq!(state, "failed");
+        assert_eq!(error, REFUSAL, "the pinned refusal sentence");
+        assert_eq!(boundary, "none", "nothing ran, so no boundary is claimed");
+        assert_eq!(wstate, "failed");
+        assert_eq!(werror, REFUSAL);
+        assert!(!ro_denied.exists(), "a refused job writes nothing");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&workspace);
+    let _ = std::fs::remove_dir_all(&outside);
 }
